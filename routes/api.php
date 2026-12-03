@@ -15,6 +15,7 @@ use App\Http\Controllers\Api\Admin\EventCategoryController as AdminEventCategory
 use App\Http\Controllers\Api\Admin\MessageReportController as AdminMessageReportController;
 use App\Http\Controllers\Api\Admin\EventReportController as AdminEventReportController;
 
+
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BusinessController;
 use App\Http\Controllers\Api\CategoryController;
@@ -62,8 +63,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::delete('/conversations/{id}/block', [ConversationController::class, 'unblock']);
     Route::get('/conversations/unread-count', [ConversationController::class, 'unreadCount']);
     Route::post('/events/{id}/conversations', [EventConversationController::class, 'store']);
-    Route::post('/conversations/{id}/messages', [MessageController::class, 'store']);
+  
     Route::post('/messages/{id}/report', [MessageReportController::class, 'store']);
+
 
 
     Route::post('/events', [EventController::class, 'store'])->middleware('role:organizer');
@@ -117,10 +119,12 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::get('/photos', [AdminPhotoController::class, 'index']);
         Route::patch('/photos/{id}/status', [AdminPhotoController::class, 'updateStatus']);
         Route::get('/stats', [AdminStatsController::class, 'index']);
+        Route::get('/categories', [AdminCategoryController::class, 'index']);
         Route::post('/categories', [AdminCategoryController::class, 'store']);
         Route::put('/categories/{id}', [AdminCategoryController::class, 'update']);
         Route::delete('/categories/{id}', [AdminCategoryController::class, 'destroy']);
         Route::post('/countries', [AdminCountryController::class, 'store']);
+        Route::get('/countries', [AdminCountryController::class, 'index']);
         Route::put('/countries/{id}', [AdminCountryController::class, 'update']);
         Route::delete('/countries/{id}', [AdminCountryController::class, 'destroy']);
         Route::post('/languages', [AdminLanguageController::class, 'store']);

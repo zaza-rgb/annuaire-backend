@@ -19,6 +19,16 @@ class CategoryController extends Controller
         return $category;
     }
 
+    public function index()
+    {
+        return Category::with('translations.language')
+            ->orderBy('id')
+            ->get()
+            ->each(fn ($category) => $category->makeVisible('translations'))
+            ->values();
+    }
+
+
     public function store(Request $request)
     {
         $data = $request->validate([

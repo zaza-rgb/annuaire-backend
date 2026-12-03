@@ -8,11 +8,12 @@ use App\Models\EventRegistration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Facades\Storage; // PHOTO
 use Illuminate\Validation\ValidationException;
 
 class EventController extends Controller
 {
-      // Liste publique : événements approuvés et pas encore terminés.
+    // Liste publique : événements approuvés et pas encore terminés.
     // Avec lat, lng et radius (km) : seulement les événements qui ont des coordonnées
     // dans ce rayon, du plus proche au plus lointain.
     public function index(Request $request)
@@ -101,11 +102,18 @@ class EventController extends Controller
             'latitude'          => 'nullable|numeric|between:-90,90',
             'longitude'         => 'nullable|numeric|between:-180,180',
             'capacity'          => 'required|integer|min:1|max:100000',
+            'photo'             => 'nullable|image|mimes:jpg,jpeg,png,webp|max:4096', // PHOTO
         ]);
+
+        // PHOTO : rangée dans storage/app/public/events (même disque que les photos de fiches)
+        $photoPath = $request->hasFile('photo')
+            ? $request->file('photo')->store('events', 'public')
+            : null;
 
         $event = Event::create([
             'title'             => $data['title'],
             'description'       => $data['description'] ?? null,
+            'photo_path'        => $photoPath, // PHOTO
             'event_category_id' => $data['event_category_id'],
             'starts_at'         => $data['starts_at'],
             'ends_at'           => $data['ends_at'],
@@ -125,6 +133,7 @@ class EventController extends Controller
     }
 
     // Modification partielle par l'organisateur propriétaire.
+    // PHOTO : avec une image, le front envoie un POST avec _method=PUT (PHP ne lit pas un PUT multipart).
     public function update(Request $request, $id)
     {
         $event = Event::find($id);
@@ -159,6 +168,7 @@ class EventController extends Controller
             'latitude'          => 'sometimes|nullable|numeric|between:-90,90',
             'longitude'         => 'sometimes|nullable|numeric|between:-180,180',
             'capacity'          => 'sometimes|integer|min:1|max:100000',
+            'photo'             => 'sometimes|image|mimes:jpg,jpeg,png,webp|max:4096', // PHOTO
         ]);
 
         if (empty($data)) {
@@ -193,16 +203,27 @@ class EventController extends Controller
             'city', 'address', 'latitude', 'longitude', 'capacity',
         ]));
 
+        // PHOTO : la nouvelle image est rangée après toutes les vérifications ci-dessus
+        $oldPhoto = $event->photo_path;
+        if ($request->hasFile('photo')) {
+            $event->photo_path = $request->file('photo')->store('events', 'public');
+        }
+
         // Revalidation par l'administrateur : événement refusé modifié, ou événement
-        // approuvé dont le titre, la description, la ville ou l'adresse changent.
+        // approuvé dont le titre, la description, la ville, l'adresse ou la photo changent.
         $resubmit = $event->status === 'rejected'
-            || ($event->status === 'approved' && $event->isDirty(['title', 'description', 'city', 'address']));
+            || ($event->status === 'approved' && $event->isDirty(['title', 'description', 'city', 'address', 'photo_path']));
 
         if ($resubmit) {
             $event->status = 'pending';
         }
 
         $event->save();
+
+        // PHOTO : l'ancienne image est supprimée seulement après l'enregistrement
+        if ($oldPhoto && $oldPhoto !== $event->photo_path) {
+            Storage::disk('public')->delete($oldPhoto);
+        }
 
         if (isset($data['language_ids'])) {
             $event->languages()->sync($data['language_ids']);

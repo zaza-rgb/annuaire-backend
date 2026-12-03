@@ -19,6 +19,16 @@ class CountryController extends Controller
         return $country;
     }
 
+    // Liste admin : chaque pays avec ses traductions fr, en et pt
+    public function index()
+    {
+        return Country::with('translations.language')
+            ->orderBy('id')
+            ->get()
+            ->each(fn ($country) => $country->makeVisible('translations'))
+            ->values();
+    }
+
     public function store(Request $request)
     {
         if ($request->has('code')) {

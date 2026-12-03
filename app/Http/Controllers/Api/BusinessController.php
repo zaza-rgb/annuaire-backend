@@ -5,6 +5,7 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Business;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB; // AJOUTÉ
 
 class BusinessController extends Controller
 {
@@ -110,6 +111,20 @@ class BusinessController extends Controller
 
         $user = $request->user();
 
+        // Un commerçant n'enregistre qu'une seule activité.
+        // Les fiches refusées ne comptent pas : il peut alors en inscrire une nouvelle.
+        if ($user->role === 'merchant') {
+            $already = Business::where('owner_id', $user->id)
+                ->whereIn('status', ['pending', 'approved'])
+                ->exists();
+
+            if ($already) {
+                return response()->json([
+                    'message' => "Un compte commerçant ne peut enregistrer qu'une seule activité.",
+                ], 409);
+            }
+        }
+
         // Ces trois champs sont fixés par le serveur, jamais par le client
         $data['status']      = 'pending';
         $data['proposed_by'] = $user->id;
@@ -136,8 +151,19 @@ class BusinessController extends Controller
             'per_page' => ['nullable', 'integer', 'min:1', 'max:100'],
         ]);
 
-        // Toutes les fiches du commerçant, quel que soit leur statut
-        $query = Business::where('owner_id', $user->id);
+        // Toutes les fiches du commerçant, quel que soit leur statut,
+        // avec les relations lues par le tableau de bord et la page de modification
+        $query = Business::where('owner_id', $user->id)
+            ->with([
+                'category',
+                'country',
+                'languages',
+                'openingHours' => fn ($q) => $q->orderBy('day_of_week')->orderBy('opens_at'),
+                // Photos de la fiche (hors avis), tous statuts : le commerçant voit celles « En attente »
+                'photos' => fn ($q) => $q->whereNull('review_id')
+                                         ->select('id', 'business_id', 'review_id', 'file_path', 'status')
+                                         ->orderBy('id'),
+            ]);
 
         if (!empty($data['status'])) {
             $query->where('status', $data['status']);
@@ -151,43 +177,66 @@ class BusinessController extends Controller
             $query->latest()->paginate($data['per_page'] ?? 20)
         );
     }
+
     public function update(Request $request, $id)
-{
-    $business = Business::findOrFail($id);
-    $user = $request->user();
+    {
+        $business = Business::findOrFail($id);
+        $user = $request->user();
 
-    // Réservé au propriétaire de la fiche
-    if ($business->owner_id !== $user->id) {
-        return response()->json([
-            'message' => 'Vous ne pouvez modifier que vos propres fiches.',
-        ], 403);
-    }
+        // Réservé au propriétaire de la fiche
+        if ((int) $business->owner_id !== (int) $user->id) {
+            return response()->json([
+                'message' => 'Vous ne pouvez modifier que vos propres fiches.',
+            ], 403);
+        }
 
-    $data = $request->validate([
-        'description'    => ['nullable', 'string'],
-        'pricing'        => ['nullable', 'string'],
-        'phone'          => ['nullable', 'string', 'max:20'],
-        'country_id'     => ['sometimes', 'integer', 'exists:countries,id'],
-        'language_ids'   => ['sometimes', 'array'],
-        'language_ids.*' => ['integer', 'exists:languages,id'],
-    ]);
+        $data = $request->validate([
+            // Identité de la fiche (page « Modifier mon établissement »)
+            'name'           => ['sometimes', 'string', 'max:150'],
+            'category_id'    => ['sometimes', 'integer', 'exists:categories,id'],
+            'city'           => ['sometimes', 'string', 'max:100'],
+            'address'        => ['sometimes', 'string', 'max:255'],
+            // Informations
+            'description'    => ['nullable', 'string'],
+            'pricing'        => ['nullable', 'string'],
+            'phone'          => ['nullable', 'string', 'max:20'],
+            'country_id'     => ['sometimes', 'integer', 'exists:countries,id'],
+            'language_ids'   => ['sometimes', 'array'],
+            'language_ids.*' => ['integer', 'exists:languages,id'],
+        ]);
 
-    // Les langues passent par la relation, pas par une colonne
-    $languageIds = $data['language_ids'] ?? null;
-    unset($data['language_ids']);
+        // Les langues passent par la relation, pas par une colonne
+        $languageIds = $data['language_ids'] ?? null;
+        unset($data['language_ids']);
 
-    // status, owner_id, proposed_by : jamais modifiables ici
-    $business->update($data);
+        // Champs d'identité : les modifier sur une fiche validée la remet en attente
+        $identityFields = ['name', 'address', 'city'];
 
-    if ($languageIds !== null) {
-        $business->languages()->sync($languageIds);
-    }
+        $backToPending = false;
 
-    $business->load(['category', 'country', 'languages'])
-        ->loadCount(['reviews as reviews_count' => fn ($q) => $q->where('status', 'approved')])
-        ->loadAvg(['reviews as average_rating' => fn ($q) => $q->where('status', 'approved')], 'rating');
+        DB::transaction(function () use ($business, $data, $languageIds, $identityFields, &$backToPending) {
+            // status, owner_id, proposed_by : jamais modifiables ici
+            $business->fill($data);
 
-    return response()->json($business);
-    
+            if ($business->status === 'approved' && $business->isDirty($identityFields)) {
+                $business->status = 'pending';
+                $backToPending = true;
+            }
+
+            $business->save();
+
+            if ($languageIds !== null) {
+                $business->languages()->sync($languageIds);
+            }
+        });
+
+        $business->load(['category', 'country', 'languages'])
+            ->loadCount(['reviews as reviews_count' => fn ($q) => $q->where('status', 'approved')])
+            ->loadAvg(['reviews as average_rating' => fn ($q) => $q->where('status', 'approved')], 'rating');
+
+        // moderation_reset : permet au front de prévenir le commerçant
+        return response()->json(array_merge($business->toArray(), [
+            'moderation_reset' => $backToPending,
+        ]));
     }
 }

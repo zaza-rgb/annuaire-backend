@@ -8,17 +8,19 @@ use Illuminate\Http\Request;
 
 class EventController extends Controller
 {
-    // Liste de tous les événements, du plus récent au plus ancien.
+    // GET /api/admin/events?status=all|pending|approved|rejected|cancelled
+    // Liste des événements, du plus récent au plus ancien.
+    // Sans statut, ou avec « all » : tous les événements.
     public function index(Request $request)
     {
         $data = $request->validate([
-            'status'   => 'sometimes|in:pending,approved,rejected,cancelled',
+            'status'   => 'sometimes|in:all,pending,approved,rejected,cancelled',
             'per_page' => 'sometimes|integer|min:1|max:100',
         ]);
 
         $query = Event::with(['category', 'languages', 'organizer:id,name,email']);
 
-        if (isset($data['status'])) {
+        if (isset($data['status']) && $data['status'] !== 'all') {
             $query->where('status', $data['status']);
         }
 
