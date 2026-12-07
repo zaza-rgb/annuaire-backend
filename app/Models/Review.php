@@ -28,4 +28,9 @@ class Review extends Model
     {
         return $this->hasMany(Photo::class);
     }
+
+        public function reports()
+    {
+        return $this->hasMany(ReviewReport::class);
+    }
 }

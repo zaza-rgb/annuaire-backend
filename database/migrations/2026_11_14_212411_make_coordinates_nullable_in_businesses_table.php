@@ -16,6 +16,7 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Échoue s'il existe des commerces sans coordonnées.
         Schema::table('businesses', function (Blueprint $table) {
             $table->decimal('latitude', 10, 7)->nullable(false)->change();
             $table->decimal('longitude', 10, 7)->nullable(false)->change();

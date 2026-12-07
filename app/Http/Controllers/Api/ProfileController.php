@@ -7,7 +7,7 @@ use Illuminate\Http\Request;
 
 class ProfileController extends Controller
 {
-    // PATCH /api/me : modifier son profil
+    // PATCH /api/v1/me : modifier son profil
     public function update(Request $request)
     {
         $data = $request->validate([

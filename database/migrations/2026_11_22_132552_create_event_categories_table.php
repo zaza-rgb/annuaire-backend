@@ -16,8 +16,8 @@ return new class extends Migration
 
         Schema::create('event_category_translations', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('event_category_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('language_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('event_category_id')->constrained('event_categories')->cascadeOnDelete();
+            $table->foreignId('language_id')->constrained('languages')->cascadeOnDelete();
             $table->string('name');
             $table->timestamps();
 

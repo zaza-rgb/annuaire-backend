@@ -1,48 +1,62 @@
 <?php
 
 use App\Http\Controllers\Api\Admin\BusinessController as AdminBusinessController;
+use App\Http\Controllers\Api\Admin\CategoryController as AdminCategoryController;
 use App\Http\Controllers\Api\Admin\ClaimController as AdminClaimController;
+use App\Http\Controllers\Api\Admin\CountryController as AdminCountryController;
+use App\Http\Controllers\Api\Admin\EventCategoryController as AdminEventCategoryController;
+use App\Http\Controllers\Api\Admin\EventController as AdminEventController;
+use App\Http\Controllers\Api\Admin\EventReportController as AdminEventReportController;
+use App\Http\Controllers\Api\Admin\LanguageController as AdminLanguageController;
+use App\Http\Controllers\Api\Admin\MessageReportController as AdminMessageReportController;
+use App\Http\Controllers\Api\Admin\PhotoController as AdminPhotoController;
 use App\Http\Controllers\Api\Admin\ReportController as AdminReportController;
 use App\Http\Controllers\Api\Admin\ReviewController as AdminReviewController;
-use App\Http\Controllers\Api\Admin\UserController as AdminUserController;
-use App\Http\Controllers\Api\Admin\PhotoController as AdminPhotoController;
+use App\Http\Controllers\Api\Admin\ReviewReportController as AdminReviewReportController;
 use App\Http\Controllers\Api\Admin\StatsController as AdminStatsController;
-use App\Http\Controllers\Api\Admin\CategoryController as AdminCategoryController;
-use App\Http\Controllers\Api\Admin\CountryController as AdminCountryController;
-use App\Http\Controllers\Api\Admin\LanguageController as AdminLanguageController;
-use App\Http\Controllers\Api\Admin\EventController as AdminEventController;
-use App\Http\Controllers\Api\Admin\EventCategoryController as AdminEventCategoryController;
-use App\Http\Controllers\Api\Admin\MessageReportController as AdminMessageReportController;
-use App\Http\Controllers\Api\Admin\EventReportController as AdminEventReportController;
-
+use App\Http\Controllers\Api\Admin\UserController as AdminUserController;
 
 use App\Http\Controllers\Api\AuthController;
 use App\Http\Controllers\Api\BusinessController;
+use App\Http\Controllers\Api\BusinessViewController;
 use App\Http\Controllers\Api\CategoryController;
 use App\Http\Controllers\Api\ClaimController;
-use App\Http\Controllers\Api\CountryController;
-use App\Http\Controllers\Api\FavoriteController;
-use App\Http\Controllers\Api\LanguageController;
-use App\Http\Controllers\Api\ProfileController;
-use App\Http\Controllers\Api\ReportController;
-use App\Http\Controllers\Api\OpeningHourController;
-use App\Http\Controllers\Api\ReviewController;
-use App\Http\Controllers\Api\PhotoController;
 use App\Http\Controllers\Api\ConversationController;
-use App\Http\Controllers\Api\MessageController;
+use App\Http\Controllers\Api\CountryController;
+use App\Http\Controllers\Api\EmailVerificationController;
 use App\Http\Controllers\Api\EventCategoryController;
 use App\Http\Controllers\Api\EventController;
+use App\Http\Controllers\Api\EventConversationController;
+use App\Http\Controllers\Api\EventMessageController;
 use App\Http\Controllers\Api\EventRegistrationController;
 use App\Http\Controllers\Api\EventReportController;
-use App\Http\Controllers\Api\Organizer\EventRegistrationController as OrganizerRegistrationController;
-use App\Http\Controllers\Api\EventConversationController;
-use Illuminate\Support\Facades\Route;
+use App\Http\Controllers\Api\FavoriteController;
+use App\Http\Controllers\Api\LanguageController;
+use App\Http\Controllers\Api\MerchantStatsController;
+use App\Http\Controllers\Api\MessageController;
 use App\Http\Controllers\Api\MessageReportController;
-use App\Http\Controllers\Api\EventMessageController;
+use App\Http\Controllers\Api\OpeningHourController;
+use App\Http\Controllers\Api\Organizer\EventRegistrationController as OrganizerRegistrationController;
+use App\Http\Controllers\Api\PhotoController;
+use App\Http\Controllers\Api\ProfileController;
+use App\Http\Controllers\Api\ReportController;
+use App\Http\Controllers\Api\ReviewController;
+use App\Http\Controllers\Api\ReviewReportController;
+use App\Http\Controllers\Api\TwoFactorController;
+use Illuminate\Support\Facades\Route;
 
 
 Route::post('/register', [AuthController::class, 'register']);
 Route::post('/login', [AuthController::class, 'login']);
+// Connexion avec Google Authenticator : deuxième étape (public, 10 essais par minute)
+Route::post('/two-factor/challenge', [AuthController::class, 'twoFactorChallenge'])->middleware('throttle:10,1,two-factor-challenge');
+// Renvoyer le code reçu par e-mail pendant la connexion (public, 10 appels par minute)
+Route::post('/two-factor/resend', [AuthController::class, 'twoFactorResend'])->middleware('throttle:10,1,two-factor-resend');
+
+// Lien de vérification de l'e-mail (public : le lien est signé). Le nom « verification.verify » est celui que Laravel utilise pour fabriquer le lien.
+Route::get('/email/verify/{id}/{hash}', [EmailVerificationController::class, 'verify'])
+    ->whereNumber('id')
+    ->name('verification.verify');
 
 Route::get('/languages', [LanguageController::class, 'index']);
 Route::get('/categories', [CategoryController::class, 'index']);
@@ -50,6 +64,8 @@ Route::get('/event-categories', [EventCategoryController::class, 'index']);
 Route::get('/countries', [CountryController::class, 'index']);
 Route::get('/businesses', [BusinessController::class, 'index']);
 Route::get('/businesses/{id}', [BusinessController::class, 'show']);
+// Statistiques : comptage des visites et des clics « Appeler » / « Envoyer un message » (public, 60 appels par minute)
+Route::post('/businesses/{id}/views', [BusinessViewController::class, 'store'])->middleware('throttle:60,1');
 Route::get('/cities', [BusinessController::class, 'cities']);
 Route::get('/events', [EventController::class, 'index']);
 Route::get('/events/{id}', [EventController::class, 'show']);
@@ -58,15 +74,23 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::get('/me', [AuthController::class, 'me']);
     Route::patch('/me', [ProfileController::class, 'update']);
     Route::post('/logout', [AuthController::class, 'logout']);
+
+    // Vérification de l'e-mail (renvoi, 6 par heure)
+    Route::post('/email/verification-notification', [EmailVerificationController::class, 'resend'])->middleware('throttle:6,60,email-verify');
+
+    // Google Authenticator : activer, confirmer, désactiver, nouveaux codes de secours (10 appels par minute)
+    Route::post('/two-factor/setup', [TwoFactorController::class, 'setup'])->middleware('throttle:10,1,two-factor');
+    Route::post('/two-factor/confirm', [TwoFactorController::class, 'confirm'])->middleware('throttle:10,1,two-factor');
+    Route::post('/two-factor/disable', [TwoFactorController::class, 'disable'])->middleware('throttle:10,1,two-factor');
+    Route::post('/two-factor/recovery-codes', [TwoFactorController::class, 'recoveryCodes'])->middleware('throttle:10,1,two-factor');
+
     Route::post('/conversations', [ConversationController::class, 'storeDirect']);
     Route::post('/conversations/{id}/block', [ConversationController::class, 'block']);
     Route::delete('/conversations/{id}/block', [ConversationController::class, 'unblock']);
     Route::get('/conversations/unread-count', [ConversationController::class, 'unreadCount']);
     Route::post('/events/{id}/conversations', [EventConversationController::class, 'store']);
-  
+
     Route::post('/messages/{id}/report', [MessageReportController::class, 'store']);
-
-
 
     Route::post('/events', [EventController::class, 'store'])->middleware('role:organizer');
 
@@ -80,8 +104,15 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::put('/businesses/{id}/opening-hours', [OpeningHourController::class, 'update']);
     Route::get('/my-businesses', [BusinessController::class, 'mine']);
     Route::put('/businesses/{id}', [BusinessController::class, 'update']);
+    Route::get('/my-reviews', [ReviewController::class, 'mine']);
+    // Statistiques de la fiche du commerçant connecté
+    Route::get('/my-stats', [MerchantStatsController::class, 'index']);
     Route::patch('/reviews/{id}/reply', [ReviewController::class, 'reply']);
+    Route::delete('/reviews/{id}/reply', [ReviewController::class, 'destroyReply']);
+    // Signaler un avis publié (tout utilisateur connecté, 10 appels par minute)
+    Route::post('/reviews/{id}/reports', [ReviewReportController::class, 'store'])->middleware('throttle:10,1');
     Route::post('/businesses/{id}/photos', [PhotoController::class, 'store']);
+    Route::delete('/businesses/{id}/photos/{photoId}', [PhotoController::class, 'destroy']);
     Route::get('/conversations', [ConversationController::class, 'index']);
     Route::post('/businesses/{id}/conversations', [ConversationController::class, 'store']);
     Route::get('/conversations/{id}/messages', [MessageController::class, 'index']);
@@ -110,6 +141,8 @@ Route::middleware('auth:sanctum')->group(function () {
         Route::patch('/businesses/{id}/status', [AdminBusinessController::class, 'updateStatus']);
         Route::get('/reviews', [AdminReviewController::class, 'index']);
         Route::patch('/reviews/{id}/status', [AdminReviewController::class, 'updateStatus']);
+        Route::get('/review-reports', [AdminReviewReportController::class, 'index']);
+        Route::patch('/review-reports/{id}', [AdminReviewReportController::class, 'update']);
         Route::get('/claims', [AdminClaimController::class, 'index']);
         Route::patch('/claims/{id}', [AdminClaimController::class, 'update']);
         Route::get('/reports', [AdminReportController::class, 'index']);

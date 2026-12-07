@@ -14,36 +14,40 @@ return new class extends Migration
             $table->text('description')->nullable();
             $table->string('photo_path')->nullable();
             $table->string('city', 100);
-            $table->string('address', 255);
+            $table->string('address');
             $table->decimal('latitude', 10, 7)->nullable();
             $table->decimal('longitude', 10, 7)->nullable();
             $table->dateTime('starts_at');
             $table->dateTime('ends_at');
             $table->unsignedInteger('capacity');
-            $table->string('status', 20)->default('pending'); // pending, approved, rejected, cancelled
-            $table->foreignId('event_category_id')->constrained();
+            $table->string('status', 20)->default('pending');
+            $table->foreignId('event_category_id')->constrained('event_categories');
             $table->foreignId('organizer_id')->constrained('users');
+            $table->timestamps();
+
             $table->index('starts_at');
             $table->index('city');
             $table->index(['latitude', 'longitude']);
-            $table->timestamps();
         });
 
         Schema::create('event_languages', function (Blueprint $table) {
-            $table->foreignId('event_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('language_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('event_id')->constrained('events')->cascadeOnDelete();
+            $table->foreignId('language_id')->constrained('languages')->cascadeOnDelete();
+
             $table->primary(['event_id', 'language_id']);
         });
 
         Schema::create('event_registrations', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('event_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
-            $table->string('entry_code', 20)->unique();
-            $table->string('status', 20)->default('registered'); // registered, cancelled
+            $table->foreignId('event_id')->constrained('events')->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
+            $table->string('entry_code', 20);
+            $table->string('status', 20)->default('registered');
             $table->dateTime('checked_in_at')->nullable();
-            $table->unique(['event_id', 'user_id']);
             $table->timestamps();
+
+            $table->unique(['event_id', 'user_id']);
+            $table->unique('entry_code');
         });
     }
 

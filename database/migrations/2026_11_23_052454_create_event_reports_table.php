@@ -10,8 +10,8 @@ return new class extends Migration
     {
         Schema::create('event_reports', function (Blueprint $table) {
             $table->id();
-            $table->foreignId('event_id')->constrained()->cascadeOnDelete();
-            $table->foreignId('user_id')->constrained()->cascadeOnDelete();
+            $table->foreignId('event_id')->constrained('events')->cascadeOnDelete();
+            $table->foreignId('user_id')->constrained('users')->cascadeOnDelete();
             $table->string('reason', 100);
             $table->text('message')->nullable();
             $table->string('status', 20)->default('open');

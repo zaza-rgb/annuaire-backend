@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Business;
+use App\Models\Photo;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB; // AJOUTÉ
 
@@ -55,8 +56,19 @@ class BusinessController extends Controller
                 ->having('distance_km', '<=', $data['radius'])
                 ->orderBy('distance_km');
         } else {
-            $query->orderBy('name');
+            $query->select('businesses.*')
+                ->orderBy('name');
         }
+
+        // Couverture de la carte : chemin de la photo principale VALIDÉE de la fiche (null s'il n'y en a pas)
+        $query->addSelect([
+            'cover_path' => Photo::select('file_path')
+                ->whereColumn('photos.business_id', 'businesses.id')
+                ->whereNull('photos.review_id')
+                ->where('photos.is_cover', true)
+                ->where('photos.status', 'approved')
+                ->limit(1),
+        ]);
 
         // Note moyenne et nombre d'avis (avis validés uniquement)
         $query->withCount(['reviews as reviews_count' => fn ($q) => $q->where('status', 'approved')])
@@ -81,8 +93,11 @@ class BusinessController extends Controller
                 'country',
                 'languages',
                 'openingHours' => fn ($q) => $q->orderBy('day_of_week')->orderBy('opens_at'),
+                // Photos validées : la photo principale d'abord, puis la galerie, puis les photos d'avis
                 'photos' => fn ($q) => $q->where('status', 'approved')
-                                         ->select('id', 'business_id', 'review_id', 'file_path'),
+                                         ->select('id', 'business_id', 'review_id', 'is_cover', 'file_path')
+                                         ->orderByDesc('is_cover')
+                                         ->orderBy('id'),
                 'reviews' => fn ($q) => $q->where('status', 'approved')
                                           ->with('user:id,name')
                                           ->latest(),
@@ -152,16 +167,18 @@ class BusinessController extends Controller
         ]);
 
         // Toutes les fiches du commerçant, quel que soit leur statut,
-        // avec les relations lues par le tableau de bord et la page de modification
+        // avec les relations lues par le tableau de bord et les pages de modification
         $query = Business::where('owner_id', $user->id)
             ->with([
                 'category',
                 'country',
                 'languages',
                 'openingHours' => fn ($q) => $q->orderBy('day_of_week')->orderBy('opens_at'),
-                // Photos de la fiche (hors avis), tous statuts : le commerçant voit celles « En attente »
+                // Photos de la fiche (hors avis), tous statuts : le commerçant voit celles « En attente ».
+                // is_cover distingue la photo principale des photos de galerie.
                 'photos' => fn ($q) => $q->whereNull('review_id')
-                                         ->select('id', 'business_id', 'review_id', 'file_path', 'status')
+                                         ->select('id', 'business_id', 'review_id', 'is_cover', 'file_path', 'status')
+                                         ->orderByDesc('is_cover')
                                          ->orderBy('id'),
             ]);
 
