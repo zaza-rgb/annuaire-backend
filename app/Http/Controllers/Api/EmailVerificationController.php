@@ -7,6 +7,7 @@ use App\Models\User;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\URL;
 
 class EmailVerificationController extends Controller
@@ -48,7 +49,18 @@ class EmailVerificationController extends Controller
             ]);
         }
 
-        $user->sendEmailVerificationNotification();
+        try {
+            $user->sendEmailVerificationNotification();
+        } catch (\Throwable $e) {
+            Log::error("Échec de l'envoi du lien de vérification", [
+                'user_id' => $user->id,
+                'error' => $e->getMessage(),
+            ]);
+
+            return response()->json([
+                'message' => "Impossible d'envoyer le lien pour le moment.",
+            ], 503);
+        }
 
         return response()->json(['message' => 'Lien de vérification envoyé.']);
     }

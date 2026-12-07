@@ -50,17 +50,17 @@ class AuthController extends Controller
             $this->sendVerificationLink($user);
         }
 
-        // Un organisateur doit être validé par l'administrateur avant de se connecter.
-        if ($user->status === 'pending') {
-            return response()->json([
-                'message' => 'Compte créé. Il sera activé après validation par un administrateur.',
-                'user' => $this->userData($user),
-            ], 201);
-        }
-
+        // Tous les comptes reçoivent un jeton. Un organisateur « pending » garde un accès limité
+        // (middleware limit.pending) jusqu'à sa validation par l'administrateur.
         $token = $user->createToken('auth_token')->plainTextToken;
 
-        return response()->json(['user' => $this->userData($user), 'token' => $token], 201);
+        $payload = ['user' => $this->userData($user), 'token' => $token];
+
+        if ($user->status === 'pending') {
+            $payload['message'] = 'Compte créé. Il sera activé après validation par un administrateur.';
+        }
+
+        return response()->json($payload, 201);
     }
 
     public function login(Request $request, EmailCodeService $emailCode)
@@ -78,11 +78,12 @@ class AuthController extends Controller
             ]);
         }
 
-        if ($user->status === 'pending') {
+        // Un organisateur en attente peut se connecter (accès limité) ; les autres comptes en attente non.
+        if ($user->status === 'pending' && ! $user->isPendingOrganizer()) {
             return response()->json(['message' => 'Compte en attente de validation.'], 403);
         }
 
-        if ($user->status !== 'active') {
+        if (! $user->canAuthenticate()) {
             return response()->json(['message' => 'Compte suspendu.'], 403);
         }
 
@@ -111,7 +112,7 @@ class AuthController extends Controller
         $user = $payload ? User::find($payload['user_id']) : null;
         $method = $payload['method'] ?? 'totp';
 
-        if (! $payload || ! $user || $user->status !== 'active' || $user->loginSecondFactor() !== $method) {
+        if (! $payload || ! $user || ! $user->canAuthenticate() || $user->loginSecondFactor() !== $method) {
             Cache::forget($key);
 
             return response()->json(['message' => 'Session expirée. Reconnecte-toi.'], 422);
@@ -182,7 +183,7 @@ class AuthController extends Controller
         $user = $payload ? User::find($payload['user_id']) : null;
 
         if (! $payload || ! $user || ($payload['method'] ?? '') !== 'email'
-            || $user->status !== 'active' || $user->loginSecondFactor() !== 'email') {
+            || ! $user->canAuthenticate() || $user->loginSecondFactor() !== 'email') {
             Cache::forget($key);
 
             return response()->json(['message' => 'Session expirée. Reconnecte-toi.'], 422);
@@ -226,19 +227,10 @@ class AuthController extends Controller
         return response()->json(['message' => 'Déconnexion réussie.']);
     }
 
+    // Même format partout (register, login, challenge, GET /me, PATCH /me) : voir User::apiData().
     private function userData(User $user): array
     {
-        return array_merge(
-            $user->only(['id', 'name', 'email', 'phone', 'role', 'status', 'language_id']),
-            [
-                'email_verified' => $user->hasVerifiedEmail(),
-                'two_factor_available' => $user->canUseTwoFactor(),   // Google Authenticator possible
-                'two_factor_enabled' => $user->hasTwoFactorEnabled(), // Google Authenticator activé
-                'two_factor_method' => $user->loginSecondFactor(),    // 'totp', 'email' ou null
-                'second_factor_active' => $user->hasSecondFactor(),
-                'profile_complete' => $user->hasCompleteProfile(),
-            ]
-        );
+        return $user->apiData();
     }
 
     // Prépare la deuxième étape de la connexion et renvoie le jeton temporaire.

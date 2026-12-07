@@ -32,17 +32,21 @@ use App\Http\Controllers\Api\EventRegistrationController;
 use App\Http\Controllers\Api\EventReportController;
 use App\Http\Controllers\Api\FavoriteController;
 use App\Http\Controllers\Api\LanguageController;
+use App\Http\Controllers\Api\MerchantProfileController;
 use App\Http\Controllers\Api\MerchantStatsController;
 use App\Http\Controllers\Api\MessageController;
 use App\Http\Controllers\Api\MessageReportController;
 use App\Http\Controllers\Api\OpeningHourController;
 use App\Http\Controllers\Api\Organizer\EventRegistrationController as OrganizerRegistrationController;
+use App\Http\Controllers\Api\OrganizerProfileController;
 use App\Http\Controllers\Api\PhotoController;
 use App\Http\Controllers\Api\ProfileController;
 use App\Http\Controllers\Api\ReportController;
 use App\Http\Controllers\Api\ReviewController;
 use App\Http\Controllers\Api\ReviewReportController;
 use App\Http\Controllers\Api\TwoFactorController;
+use App\Http\Middleware\EnsureMerchantCanCreateBusiness;
+use App\Http\Middleware\EnsureOrganizerCanSubmit;
 use Illuminate\Support\Facades\Route;
 
 
@@ -70,7 +74,8 @@ Route::get('/cities', [BusinessController::class, 'cities']);
 Route::get('/events', [EventController::class, 'index']);
 Route::get('/events/{id}', [EventController::class, 'show']);
 
-Route::middleware('auth:sanctum')->group(function () {
+// limit.pending : un organisateur en attente de validation n'a accès qu'à quelques routes (voir LimitPendingAccount)
+Route::middleware(['auth:sanctum', 'limit.pending'])->group(function () {
     Route::get('/me', [AuthController::class, 'me']);
     Route::patch('/me', [ProfileController::class, 'update']);
     Route::post('/logout', [AuthController::class, 'logout']);
@@ -92,9 +97,12 @@ Route::middleware('auth:sanctum')->group(function () {
 
     Route::post('/messages/{id}/report', [MessageReportController::class, 'store']);
 
-    Route::post('/events', [EventController::class, 'store'])->middleware('role:organizer');
+    // Créer un événement : e-mail vérifié, double authentification et profil complet exigés (EnsureOrganizerCanSubmit),
+    // sauf pour un brouillon ("draft": true, paramètre allow-drafts) qui ne part pas en validation
+    Route::post('/events', [EventController::class, 'store'])->middleware(['role:organizer', EnsureOrganizerCanSubmit::class . ':allow-drafts']);
 
-    Route::post('/businesses', [BusinessController::class, 'store']);
+    // Créer une fiche : un commerçant doit avoir l'e-mail vérifié et un profil complet (EnsureMerchantCanCreateBusiness) ; les autres rôles ne sont pas touchés
+    Route::post('/businesses', [BusinessController::class, 'store'])->middleware(EnsureMerchantCanCreateBusiness::class);
     Route::get('/favorites', [FavoriteController::class, 'index']);
     Route::post('/businesses/{id}/favorite', [FavoriteController::class, 'store']);
     Route::delete('/businesses/{id}/favorite', [FavoriteController::class, 'destroy']);
@@ -129,10 +137,25 @@ Route::middleware('auth:sanctum')->group(function () {
     // Organisateur : réservé au rôle organizer
     Route::middleware('role:organizer')->prefix('organizer')->group(function () {
         Route::get('/events', [EventController::class, 'organized']);
+        // Aperçu d'un de mes événements, tous statuts, forme complète
+        Route::get('/events/{id}', [EventController::class, 'organizerShow'])->whereNumber('id');
         Route::put('/events/{id}', [EventController::class, 'update']);
+        // Supprimer un brouillon (409 pour les autres statuts)
+        Route::delete('/events/{id}', [EventController::class, 'destroy'])->whereNumber('id');
+        // Soumettre un brouillon (ou renvoyer un événement refusé) : mêmes exigences que la création directe
+        Route::post('/events/{id}/submit', [EventController::class, 'submit'])->middleware(EnsureOrganizerCanSubmit::class);
         Route::patch('/events/{id}/cancel', [EventController::class, 'cancel']);
         Route::get('/events/{id}/registrations', [OrganizerRegistrationController::class, 'index']);
         Route::post('/events/{id}/check-in', [OrganizerRegistrationController::class, 'checkIn']);
+        // Profil de l'organisateur (ouvert aussi à un compte en attente : voir LimitPendingAccount)
+        Route::get('/profile', [OrganizerProfileController::class, 'show']);
+        Route::put('/profile', [OrganizerProfileController::class, 'update']);
+    });
+
+    // Commerçant : réservé au rôle merchant
+    Route::middleware('role:merchant')->prefix('merchant')->group(function () {
+        Route::get('/profile', [MerchantProfileController::class, 'show']);
+        Route::put('/profile', [MerchantProfileController::class, 'update']);
     });
 
     // Administration : réservée au rôle admin

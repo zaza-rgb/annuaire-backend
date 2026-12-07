@@ -124,7 +124,7 @@ class TwoFactorController extends Controller
     private function unavailable(): JsonResponse
     {
         return response()->json([
-            'message' => 'Google Authenticator est réservé aux comptes commerçant et organisateur.',
+            'message' => "Google Authenticator n'est pas disponible pour ce type de compte.",
         ], 403);
     }
 

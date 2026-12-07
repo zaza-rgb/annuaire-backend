@@ -8,13 +8,19 @@ class Event extends Model
 {
     protected $fillable = [
         'title', 'description', 'photo_path', 'city', 'address',
-        'latitude', 'longitude', 'starts_at', 'ends_at', 'capacity',
-        'status', 'event_category_id', 'organizer_id',
+        'is_online', 'online_url', 'country_code',
+        'latitude', 'longitude', 'starts_at', 'ends_at', 'capacity', 'unlimited_capacity',
+        'registration_required', 'contact_email', 'contact_phone', 'contact_whatsapp',
+        'status', 'moderation_reason', 'admin_message',
+        'event_category_id', 'organizer_id',
     ];
 
-       protected $casts = [
+    protected $casts = [
         'starts_at' => 'datetime:Y-m-d H:i:s',
         'ends_at' => 'datetime:Y-m-d H:i:s',
+        'is_online' => 'boolean',
+        'registration_required' => 'boolean',
+        'unlimited_capacity' => 'boolean',
     ];
 
     public function category()

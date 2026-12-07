@@ -42,6 +42,14 @@ class EventRegistrationController extends Controller
                 return response()->json(['message' => 'Cet événement est terminé.'], 409);
             }
 
+            // Entrée libre : pas d'inscription, donc ni code d'entrée ni pointage.
+            if (!$event->registration_required) {
+                return response()->json([
+                    'message' => "Cet événement est en entrée libre : aucune inscription n'est nécessaire.",
+                    'code'    => 'registration_not_required',
+                ], 409);
+            }
+
             $registration = EventRegistration::where('event_id', $event->id)
                 ->where('user_id', $user->id)
                 ->first();
@@ -54,7 +62,8 @@ class EventRegistrationController extends Controller
                 ->where('status', 'registered')
                 ->count();
 
-            if ($taken >= $event->capacity) {
+            // Places illimitées : capacity est vide (null), il n'y a pas de limite à vérifier.
+            if ($event->capacity !== null && $taken >= $event->capacity) {
                 return response()->json(['message' => 'Événement complet.'], 409);
             }
 

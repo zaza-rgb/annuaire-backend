@@ -15,7 +15,8 @@ use Laravel\Sanctum\HasApiTokens;
     'phone',
     'language_id',])]
 #[Hidden(['password', 'remember_token',
-    'two_factor_secret', 'two_factor_recovery_codes', 'two_factor_last_step'])]
+    'two_factor_secret', 'two_factor_recovery_codes', 'two_factor_last_step',
+    'two_factor_confirmed_at'])]
 class User extends Authenticatable implements MustVerifyEmail
 {
     /** @use HasFactory<UserFactory> */
@@ -36,6 +37,18 @@ class User extends Authenticatable implements MustVerifyEmail
             'two_factor_confirmed_at' => 'datetime',
             'two_factor_last_step' => 'integer',
         ];
+    }
+
+    /** Organisateur en attente de validation par l'administrateur (accès limité). */
+    public function isPendingOrganizer(): bool
+    {
+        return $this->role === 'organizer' && $this->status === 'pending';
+    }
+
+    /** Peut ouvrir une session : compte actif, ou organisateur en attente. */
+    public function canAuthenticate(): bool
+    {
+        return $this->status === 'active' || $this->isPendingOrganizer();
     }
 
     /** Google Authenticator est activé quand le premier code a été confirmé. */
@@ -75,12 +88,97 @@ class User extends Authenticatable implements MustVerifyEmail
     }
 
     /**
-     * Profil complet ? Vrai tant qu'aucun profil n'existe.
-     * Lots B et C : sera calculé d'après organizer_profiles et merchant_profiles.
+     * Profil complet ? Organisateur : d'après organizer_profiles (lot B).
+     * Commerçant : d'après merchant_profiles (lot C).
+     * Autres rôles : toujours vrai.
      */
     public function hasCompleteProfile(): bool
     {
+        if ($this->role === 'organizer') {
+            return $this->organizerProfile?->isComplete() ?? false;
+        }
+
+        if ($this->role === 'merchant') {
+            return $this->merchantProfile?->isComplete() ?? false;
+        }
+
         return true;
+    }
+
+    /**
+     * Ce qui manque pour soumettre un événement (lot B) : 'email', 'second_factor', 'profile'.
+     * Liste vide = l'organisateur peut soumettre.
+     */
+    public function missingForSubmission(): array
+    {
+        $missing = [];
+
+        if (! $this->hasVerifiedEmail()) {
+            $missing[] = 'email';
+        }
+
+        if (! $this->hasSecondFactor()) {
+            $missing[] = 'second_factor';
+        }
+
+        if (! $this->hasCompleteProfile()) {
+            $missing[] = 'profile';
+        }
+
+        return $missing;
+    }
+
+    /**
+     * Ce qui manque pour créer une fiche (lot C) : 'email', 'profile'.
+     * Seuls les commerçants sont concernés : liste vide pour les autres rôles.
+     * Google Authenticator reste facultatif.
+     */
+    public function missingForBusiness(): array
+    {
+        if ($this->role !== 'merchant') {
+            return [];
+        }
+
+        $missing = [];
+
+        if (! $this->hasVerifiedEmail()) {
+            $missing[] = 'email';
+        }
+
+        if (! $this->hasCompleteProfile()) {
+            $missing[] = 'profile';
+        }
+
+        return $missing;
+    }
+
+    public function organizerProfile()
+    {
+        return $this->hasOne(OrganizerProfile::class);
+    }
+
+    public function merchantProfile()
+    {
+        return $this->hasOne(MerchantProfile::class);
+    }
+
+    /**
+     * Représentation du compte renvoyée par l'API (register, login, challenge, GET /me, PATCH /me).
+     * Une seule source : AuthController::userData() et ProfileController l'utilisent toutes les deux.
+     */
+    public function apiData(): array
+    {
+        return array_merge(
+            $this->only(['id', 'name', 'email', 'phone', 'role', 'status', 'language_id']),
+            [
+                'email_verified' => $this->hasVerifiedEmail(),
+                'two_factor_available' => $this->canUseTwoFactor(),   // Google Authenticator possible
+                'two_factor_enabled' => $this->hasTwoFactorEnabled(), // Google Authenticator activé
+                'two_factor_method' => $this->loginSecondFactor(),    // 'totp', 'email' ou null
+                'second_factor_active' => $this->hasSecondFactor(),
+                'profile_complete' => $this->hasCompleteProfile(),
+            ]
+        );
     }
 
     public function language()

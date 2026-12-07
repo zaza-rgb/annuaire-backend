@@ -19,6 +19,7 @@ class ProfileController extends Controller
         $user = $request->user();
         $user->update($data);
 
-        return response()->json($user->fresh());
+        // Même format que GET /me (userData) : le front garde ses clés après une modification.
+        return response()->json($user->fresh()->apiData());
     }
 }
