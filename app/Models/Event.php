@@ -38,6 +38,16 @@ class Event extends Model
         return $this->belongsToMany(Language::class, 'event_languages');
     }
 
+    public function photos()
+    {
+        return $this->hasMany(EventPhoto::class)->orderBy('id');
+    }
+
+    public function documents()
+    {
+        return $this->hasMany(EventDocument::class)->orderBy('id');
+    }
+
     public function registrations()
     {
         return $this->hasMany(EventRegistration::class);

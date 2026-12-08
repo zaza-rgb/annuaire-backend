@@ -11,6 +11,7 @@ use App\Models\EventRegistration;
 use App\Models\EventReport;
 use App\Models\Message;
 use App\Models\MessageReport;
+use App\Models\OrganizerProfile;
 use App\Models\Photo;
 use App\Models\Report;
 use App\Models\Review;
@@ -51,7 +52,10 @@ class StatsController extends Controller
                 'approved' => $events['approved'] ?? 0,
                 'rejected' => $events['rejected'] ?? 0,
                 'cancelled' => $events['cancelled'] ?? 0,
+                'complement_requested' => $events['complement_requested'] ?? 0,
+                'unpublished' => $events['unpublished'] ?? 0,
             ],
+            'organizers_verified' => OrganizerProfile::whereNotNull('verified_at')->count(),
             'registrations' => [
                 'active' => EventRegistration::where('status', 'registered')->count(),
                 'checked_in' => EventRegistration::where('status', 'registered')

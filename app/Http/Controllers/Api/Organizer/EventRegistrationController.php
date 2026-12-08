@@ -48,6 +48,23 @@ class EventRegistrationController extends Controller
             return response()->json(['message' => 'Événement introuvable.'], 404);
         }
 
+        // Pas de pointage pour un événement annulé, refusé ou dépublié. Un événement repassé en attente
+        // après une modification reste pointable, pour ne pas bloquer l'entrée le jour même.
+        if (in_array($event->status, ['cancelled', 'rejected', 'unpublished'], true)) {
+            return response()->json([
+                'message' => "Le pointage n'est pas possible pour un événement annulé, refusé ou dépublié.",
+                'code'    => 'check_in_not_allowed',
+            ], 409);
+        }
+
+        // Pointage possible à partir du jour de l'événement (heure de São Paulo).
+        if ($event->starts_at && now('America/Sao_Paulo')->toDateString() < $event->starts_at->toDateString()) {
+            return response()->json([
+                'message' => "Le pointage ouvre le jour de l'événement.",
+                'code'    => 'check_in_not_open',
+            ], 409);
+        }
+
         $data = $request->validate([
             'entry_code' => 'required|string|max:20',
         ]);

@@ -16,6 +16,9 @@ class EventController extends Controller
 {
     private const PHONE_REGEX = 'regex:/^\+55\d{10,11}$/';
 
+    // Après une décision de l'administrateur, l'organisateur corrige puis renvoie en validation
+    private const TO_FIX = ['rejected', 'complement_requested', 'unpublished'];
+
     // Liste publique : événements approuvés et pas encore terminés.
     // Avec lat, lng et radius (km) : seulement les événements qui ont des coordonnées
     // dans ce rayon, du plus proche au plus lointain.
@@ -201,6 +204,10 @@ class EventController extends Controller
     // Modification partielle par l'organisateur propriétaire.
     // PHOTO : avec une image, le front envoie un POST avec _method=PUT (PHP ne lit pas un PUT multipart).
     // Un brouillon reste un brouillon : seul POST /organizer/events/{id}/submit le fait passer en attente.
+    //
+    // Brouillon périmé (date de fin passée) : refusé en 409 draft_expired, sauf si la requête
+    // envoie de nouvelles dates (starts_at ou ends_at) ; la nouvelle fin doit alors être dans le futur.
+    // Un autre événement dont la fin est passée reste refusé (« Cet événement est terminé. »).
     public function update(Request $request, $id)
     {
         $event = Event::find($id);
@@ -217,7 +224,13 @@ class EventController extends Controller
             return response()->json(['message' => 'Un événement annulé ne peut pas être modifié.'], 409);
         }
 
-        if ($event->ends_at?->isPast()) {
+        $expiredDraft = $event->status === 'draft' && $event->ends_at?->isPast();
+
+        if ($expiredDraft) {
+            if (!$request->hasAny(['starts_at', 'ends_at'])) {
+                return $this->draftExpired();
+            }
+        } elseif ($event->ends_at?->isPast()) {
             return response()->json(['message' => 'Cet événement est terminé.'], 409);
         }
 
@@ -271,6 +284,13 @@ class EventController extends Controller
         $start = array_key_exists('starts_at', $data) ? ($data['starts_at'] ? Carbon::parse($data['starts_at']) : null) : $event->starts_at;
         $end = array_key_exists('ends_at', $data) ? ($data['ends_at'] ? Carbon::parse($data['ends_at']) : null) : $event->ends_at;
 
+        // Brouillon périmé : la date de fin passée doit être remplacée par une date à venir.
+        if ($expiredDraft && $end && $end->isPast()) {
+            throw ValidationException::withMessages([
+                'ends_at' => ['La date de fin de ce brouillon est passée : indique une nouvelle date de fin à venir.'],
+            ]);
+        }
+
         if ($start && $end && $end->lte($start)) {
             throw ValidationException::withMessages([
                 'ends_at' => ['La fin doit être après le début.'],
@@ -287,7 +307,7 @@ class EventController extends Controller
             && $event->registration_required
             && $registered > 0) {
             return response()->json([
-                'message' => "Il y a déjà {$registered} inscrits : l'événement ne peut plus passer en entrée libre.",
+                'message' => "Il y a déjà {$registered} " . ($registered > 1 ? 'inscrits' : 'inscrit') . " : l'événement ne peut plus passer en entrée libre.",
                 'code'    => 'has_registrations',
             ], 409);
         }
@@ -317,11 +337,11 @@ class EventController extends Controller
             $event->country_code = strtoupper($data['country_code']);
         }
 
-        // Revalidation par l'administrateur : événement refusé modifié, ou événement
-        // approuvé dont le titre, la description, la ville, l'adresse, le lien en ligne ou la photo changent.
-        $resubmit = $event->status === 'rejected'
+        // Revalidation par l'administrateur : événement refusé, à compléter ou dépublié qui est modifié, ou événement
+        // approuvé dont le titre, la description, la ville, l'adresse, le lien en ligne, l'inscription obligatoire ou la photo changent.
+        $resubmit = in_array($event->status, self::TO_FIX, true)
             || ($event->status === 'approved' && (
-                $event->isDirty(['title', 'description', 'city', 'address', 'is_online', 'online_url'])
+                $event->isDirty(['title', 'description', 'city', 'address', 'is_online', 'online_url', 'registration_required'])
                 || $request->hasFile('photo')
             ));
 
@@ -343,6 +363,7 @@ class EventController extends Controller
 
         if ($resubmit) {
             $event->status = 'pending';
+            $event->moderation_reason = null; // le motif reste dans l'historique
         }
 
         // PHOTO : la nouvelle image est rangée après toutes les vérifications ci-dessus
@@ -365,7 +386,7 @@ class EventController extends Controller
         return response()->json($event->load(['category', 'languages']));
     }
 
-    // Soumission d'un brouillon (ou renvoi d'un événement refusé) à l'administrateur.
+    // Soumission d'un brouillon (ou renvoi d'un événement refusé, à compléter ou dépublié) à l'administrateur.
     // Le blocage e-mail / sécurité / profil est fait avant, par EnsureOrganizerCanSubmit.
     public function submit(Request $request, $id)
     {
@@ -379,21 +400,25 @@ class EventController extends Controller
             return response()->json(['message' => 'Cet événement ne vous appartient pas.'], 403);
         }
 
-        if (!in_array($event->status, ['draft', 'rejected'], true)) {
+        if (!in_array($event->status, ['draft', ...self::TO_FIX], true)) {
             return response()->json([
-                'message' => 'Seul un brouillon ou un événement refusé peut être soumis.',
+                'message' => 'Cet événement ne peut pas être soumis dans son état actuel.',
                 'code'    => 'not_submittable',
             ], 409);
         }
 
         if ($event->ends_at?->isPast()) {
-            return response()->json(['message' => 'Cet événement est terminé.'], 409);
+            // Un brouillon périmé a un message dédié (modifier les dates ou le supprimer)
+            return $event->status === 'draft'
+                ? $this->draftExpired()
+                : response()->json(['message' => 'Cet événement est terminé.'], 409);
         }
 
         // Mêmes champs obligatoires que la création directe ; le début doit être à venir.
         $this->checkComplete($event, $event->languages()->count(), true);
 
         $event->status = 'pending';
+        $event->moderation_reason = null;
         $event->save();
 
         return response()->json($event->load(['category', 'languages']));
@@ -431,12 +456,12 @@ class EventController extends Controller
     public function organized(Request $request)
     {
         $data = $request->validate([
-            'status'   => 'sometimes|in:draft,pending,approved,rejected,cancelled',
+            'status'   => 'sometimes|in:draft,pending,approved,rejected,complement_requested,unpublished,cancelled',
             'per_page' => 'sometimes|integer|min:1|max:100',
         ]);
 
         $query = Event::where('organizer_id', $request->user()->id)
-            ->with(['category.translations', 'languages', 'organizer:id,name'])
+            ->with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
             ->withCount([
                 'registrations as registered_count' => fn ($q) => $q->where('status', 'registered'),
                 'registrations as checked_in_count' => fn ($q) => $q->where('status', 'registered')->whereNotNull('checked_in_at'),
@@ -457,7 +482,7 @@ class EventController extends Controller
     // en forme complète : sert au formulaire pour rouvrir un brouillon et à l'affichage du motif d'un refus.
     public function organizerShow(Request $request, $id)
     {
-        $event = Event::with(['category.translations', 'languages', 'organizer:id,name'])
+        $event = Event::with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
             ->withCount([
                 'registrations as registered_count' => fn ($q) => $q->where('status', 'registered'),
                 'registrations as checked_in_count' => fn ($q) => $q->where('status', 'registered')->whereNotNull('checked_in_at'),
@@ -478,6 +503,7 @@ class EventController extends Controller
     }
 
     // Suppression définitive, réservée aux brouillons (un événement soumis s'annule avec cancel).
+    // Un brouillon périmé peut toujours être supprimé.
     public function destroy(Request $request, $id)
     {
         $event = Event::find($id);
@@ -498,13 +524,25 @@ class EventController extends Controller
         }
 
         $photo = $event->photo_path;
+        $galleryPaths = $event->photos()->pluck('file_path')->all();
+        $documentPaths = $event->documents()->pluck('file_path')->all();
 
         $event->languages()->detach();
-        $event->delete();
+        $event->delete(); // les lignes event_photos et event_documents partent avec (clé étrangère en cascade)
 
         // PHOTO : supprimée seulement après la suppression de l'événement
         if ($photo) {
             Storage::disk('public')->delete($photo);
+        }
+
+        // Galerie : fichiers supprimés après l'événement
+        if ($galleryPaths !== []) {
+            Storage::disk('public')->delete($galleryPaths);
+        }
+
+        // Justificatifs : disque privé
+        if ($documentPaths !== []) {
+            Storage::disk('local')->delete($documentPaths);
         }
 
         return response()->noContent();
@@ -513,7 +551,7 @@ class EventController extends Controller
     private function publicQuery()
     {
         return Event::where('status', 'approved')
-            ->with(['category.translations', 'languages', 'organizer:id,name'])
+            ->with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
             ->withCount(['registrations as registered_count' => fn ($q) => $q->where('status', 'registered')]);
     }
 
@@ -580,6 +618,15 @@ class EventController extends Controller
         }
     }
 
+    // Brouillon dont la date de fin est passée : modifier les dates ou le supprimer.
+    private function draftExpired()
+    {
+        return response()->json([
+            'message' => 'La date de cet événement est passée. Modifie les dates ou supprime le brouillon.',
+            'code'    => 'draft_expired',
+        ], 409);
+    }
+
     // Même réponse que le middleware EnsureOrganizerCanSubmit
     private function verificationRequired(array $missing)
     {
@@ -624,7 +671,9 @@ class EventController extends Controller
                 ? ['id' => $event->category->id, 'code' => $event->category->code, 'name' => $event->category->name]
                 : null,
             'languages'             => $event->languages->map(fn ($l) => ['id' => $l->id, 'code' => $l->code, 'name' => $l->name])->values(),
-            'organizer'             => ['name' => $event->organizer->name],
+            // Galerie : 5 photos au maximum, de la plus ancienne à la plus récente (l'affiche est photo_path)
+            'photos'                => $event->photos->map(fn ($p) => ['id' => $p->id, 'file_path' => $p->file_path])->values(),
+            'organizer'             => $this->presentOrganizer($event),
         ];
 
         if ($owner) {
@@ -639,5 +688,19 @@ class EventController extends Controller
         }
 
         return $data;
+    }
+
+    // Organisateur : profil public seulement (ni telephone, ni WhatsApp, ni e-mail)
+    private function presentOrganizer(Event $event): array
+    {
+        $profile = $event->organizer->organizerProfile;
+
+        return [
+            'name'              => $event->organizer->name,
+            'organization_name' => $profile?->organization_name,
+            'organizer_type'    => $profile?->organizer_type,
+            'city'              => $profile?->city,
+            'logo_url'          => $profile?->logo_url,
+        ];
     }
 }

@@ -14,6 +14,8 @@ use App\Http\Controllers\Api\Admin\ReportController as AdminReportController;
 use App\Http\Controllers\Api\Admin\ReviewController as AdminReviewController;
 use App\Http\Controllers\Api\Admin\ReviewReportController as AdminReviewReportController;
 use App\Http\Controllers\Api\Admin\StatsController as AdminStatsController;
+use App\Http\Controllers\Api\NotificationController;
+use App\Http\Controllers\Api\Admin\OrganizerController as AdminOrganizerController;
 use App\Http\Controllers\Api\Admin\UserController as AdminUserController;
 
 use App\Http\Controllers\Api\AuthController;
@@ -27,7 +29,9 @@ use App\Http\Controllers\Api\EmailVerificationController;
 use App\Http\Controllers\Api\EventCategoryController;
 use App\Http\Controllers\Api\EventController;
 use App\Http\Controllers\Api\EventConversationController;
+use App\Http\Controllers\Api\EventDocumentController;
 use App\Http\Controllers\Api\EventMessageController;
+use App\Http\Controllers\Api\EventPhotoController;
 use App\Http\Controllers\Api\EventRegistrationController;
 use App\Http\Controllers\Api\EventReportController;
 use App\Http\Controllers\Api\FavoriteController;
@@ -76,6 +80,10 @@ Route::get('/events/{id}', [EventController::class, 'show']);
 
 // limit.pending : un organisateur en attente de validation n'a accès qu'à quelques routes (voir LimitPendingAccount)
 Route::middleware(['auth:sanctum', 'limit.pending'])->group(function () {
+    Route::get('/notifications', [NotificationController::class, 'index']);
+    Route::get('/notifications/unread-count', [NotificationController::class, 'unreadCount']);
+    Route::patch('/notifications/{id}/read', [NotificationController::class, 'markAsRead']);
+    Route::post('/notifications/read-all', [NotificationController::class, 'markAllAsRead']);
     Route::get('/me', [AuthController::class, 'me']);
     Route::patch('/me', [ProfileController::class, 'update']);
     Route::post('/logout', [AuthController::class, 'logout']);
@@ -145,6 +153,14 @@ Route::middleware(['auth:sanctum', 'limit.pending'])->group(function () {
         // Soumettre un brouillon (ou renvoyer un événement refusé) : mêmes exigences que la création directe
         Route::post('/events/{id}/submit', [EventController::class, 'submit'])->middleware(EnsureOrganizerCanSubmit::class);
         Route::patch('/events/{id}/cancel', [EventController::class, 'cancel']);
+        // Galerie de l'événement : 5 photos au maximum (l'affiche passe par le champ "photo" de POST /events et PUT /events/{id})
+        Route::post('/events/{id}/photos', [EventPhotoController::class, 'store'])->whereNumber('id');
+        Route::delete('/events/{id}/photos/{photoId}', [EventPhotoController::class, 'destroy'])->whereNumber('id')->whereNumber('photoId');
+        // Justificatifs de l'événement (disque privé) : envoi, liste, téléchargement par l'organisateur, suppression
+        Route::get('/events/{id}/documents', [EventDocumentController::class, 'index'])->whereNumber('id');
+        Route::post('/events/{id}/documents', [EventDocumentController::class, 'store'])->whereNumber('id');
+        Route::get('/events/{id}/documents/{documentId}', [EventDocumentController::class, 'download'])->whereNumber('id')->whereNumber('documentId');
+        Route::delete('/events/{id}/documents/{documentId}', [EventDocumentController::class, 'destroy'])->whereNumber('id')->whereNumber('documentId');
         Route::get('/events/{id}/registrations', [OrganizerRegistrationController::class, 'index']);
         Route::post('/events/{id}/check-in', [OrganizerRegistrationController::class, 'checkIn']);
         // Profil de l'organisateur (ouvert aussi à un compte en attente : voir LimitPendingAccount)
@@ -175,6 +191,8 @@ Route::middleware(['auth:sanctum', 'limit.pending'])->group(function () {
         Route::get('/photos', [AdminPhotoController::class, 'index']);
         Route::patch('/photos/{id}/status', [AdminPhotoController::class, 'updateStatus']);
         Route::get('/stats', [AdminStatsController::class, 'index']);
+        Route::get('/organizers', [AdminOrganizerController::class, 'index']);
+        Route::patch('/organizers/{id}/verification', [AdminOrganizerController::class, 'verification'])->whereNumber('id');
         Route::get('/categories', [AdminCategoryController::class, 'index']);
         Route::post('/categories', [AdminCategoryController::class, 'store']);
         Route::put('/categories/{id}', [AdminCategoryController::class, 'update']);
@@ -187,6 +205,9 @@ Route::middleware(['auth:sanctum', 'limit.pending'])->group(function () {
         Route::put('/languages/{id}', [AdminLanguageController::class, 'update']);
         Route::delete('/languages/{id}', [AdminLanguageController::class, 'destroy']);
         Route::get('/events', [AdminEventController::class, 'index']);
+        // Fiche de revue et justificatifs (accès enregistré)
+        Route::get('/events/{id}', [AdminEventController::class, 'show'])->whereNumber('id');
+        Route::get('/events/{id}/documents/{documentId}', [AdminEventController::class, 'downloadDocument'])->whereNumber('id')->whereNumber('documentId');
         Route::patch('/events/{id}/status', [AdminEventController::class, 'updateStatus']);
         Route::post('/event-categories', [AdminEventCategoryController::class, 'store']);
         Route::put('/event-categories/{id}', [AdminEventCategoryController::class, 'update']);
