@@ -14,6 +14,19 @@ return [
     |
     */
 
+    'stripe' => [
+        'pix' => env('STRIPE_PIX', false),
+        'secret' => env('STRIPE_SECRET'),
+        'webhook_secret' => env('STRIPE_WEBHOOK_SECRET'),
+    ],
+
+    'payement' => [
+        'url' => env('PAYEMENT_API_URL', 'https://passerellepaiement.wasmer.app/api/v1'),
+        'secret_key' => env('PAYEMENT_SECRET_KEY'),
+        // Francs CFA pour 1 réal (vide : pas de Mobile Money sur les billets en BRL)
+        'brl_xof' => env('PAYEMENT_BRL_XOF'),
+    ],
+
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],

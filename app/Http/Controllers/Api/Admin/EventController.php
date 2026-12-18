@@ -6,10 +6,12 @@ use App\Http\Controllers\Controller;
 use App\Models\Event;
 use App\Models\EventDocument;
 use App\Models\EventModerationLog;
+use App\Models\EventOrder;
 use App\Notifications\MerchantNotification;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 
 // Modération des événements. L'administrateur ne voit jamais les brouillons.
 class EventController extends Controller
@@ -29,7 +31,7 @@ class EventController extends Controller
             'per_page' => 'sometimes|integer|min:1|max:100',
         ]);
 
-        $query = Event::with(['category', 'languages', 'organizer:id,name,email'])
+        $query = Event::with(['category', 'languages', 'organizer:id,name,email,role'])
             ->where('status', '!=', 'draft');
 
         if (isset($data['status']) && $data['status'] !== 'all') {
@@ -41,10 +43,10 @@ class EventController extends Controller
             ->paginate($data['per_page'] ?? 20);
     }
 
-    // Fiche de revue : événement, organisateur et son profil, justificatifs, historique.
+    // Fiche de revue : événement, organisateur (compte Organisateur ou Entreprise) et son profil, justificatifs, historique.
     public function show($id)
     {
-        $event = Event::with(['category', 'languages', 'photos', 'documents', 'organizer.organizerProfile'])
+        $event = Event::with(['category', 'languages', 'photos', 'documents', 'tickets', 'organizer.organizerProfile', 'organizer.merchantProfile'])
             ->where('status', '!=', 'draft')
             ->find($id);
 
@@ -53,27 +55,25 @@ class EventController extends Controller
         }
 
         $organizer = $event->organizer;
-        $profile = $organizer->organizerProfile;
+        $profile = $organizer->hostProfile();
 
         return response()->json([
-            'event'     => $event->makeHidden(['organizer', 'documents']),
+            'event'     => $event->makeHidden(['organizer', 'documents', 'tickets']),
+            'tickets'   => $event->tickets->map->present()->values(),
             'organizer' => [
                 'id'             => $organizer->id,
+                'role'           => $organizer->role,
+                // « organizer » (compte Organisateur) ou « business » (compte Entreprise)
+                'host_type'      => $organizer->role === 'organizer' ? 'organizer' : 'business',
                 'name'           => $organizer->name,
                 'email'          => $organizer->email,
                 'email_verified' => $organizer->email_verified_at !== null,
                 'profile'        => $profile
-                    ? array_merge($profile->toArray(), ['logo_url' => $profile->logo_url])
+                    ? array_merge($profile->toArray(), ['logo_url' => $profile->logo_url ?? null])
                     : null,
             ],
             // Sans chemin de fichier : le téléchargement passe par la route dédiée
-            'documents' => $event->documents->map(fn ($d) => [
-                'id'            => $d->id,
-                'original_name' => $d->original_name,
-                'mime_type'     => $d->mime_type,
-                'size'          => $d->size,
-                'created_at'    => $d->created_at?->format('Y-m-d H:i:s'),
-            ])->values(),
+            'documents' => $event->documents->map(fn ($d) => $d->apiData())->values(),
             'history'   => EventModerationLog::with('admin:id,name')
                 ->where('event_id', $event->id)
                 ->orderBy('id')
@@ -83,11 +83,14 @@ class EventController extends Controller
 
     // PATCH /api/v1/admin/events/{id}/status  { status, reason }
     // Le motif est obligatoire pour refuser, demander un complément ou dépublier.
+    // refund_orders (facultatif, seulement avec unpublished) : les billets déjà payés passent à « to_refund »
+    // (page « Ventes »), l'admin les rembourse ensuite avec le bouton « Rembourser ».
     public function updateStatus(Request $request, $id)
     {
         $data = $request->validate([
             'status' => 'required|in:approved,rejected,complement_requested,unpublished',
             'reason' => 'required_unless:status,approved|nullable|string|max:2000',
+            'refund_orders' => 'sometimes|boolean',
         ]);
 
         // Verrou : deux administrateurs ne décident pas en même temps sur le même événement
@@ -119,6 +122,15 @@ class EventController extends Controller
 
             $event->update(['status' => $to, 'moderation_reason' => $reason]);
 
+            $toRefund = 0;
+            if ($to === 'unpublished' && $request->boolean('refund_orders')) {
+                $toRefund = EventOrder::where('event_id', $event->id)->where('status', 'paid')->update(['status' => 'to_refund']);
+
+                // « Dépublier et rembourser » : l'événement n'aura pas lieu, on prévient les autres inscrits.
+                // La dépublication simple ne prévient personne.
+                DB::afterCommit(fn () => rescue(fn () => \App\Services\EventCancellationNotifier::notify($event, $reason)));
+            }
+
             EventModerationLog::create([
                 'event_id'    => $event->id,
                 'admin_id'    => $request->user()->id,
@@ -135,7 +147,54 @@ class EventController extends Controller
                 'reason'   => $reason,
             ]))));
 
-            return response()->json($event->load(['category', 'languages', 'organizer:id,name,email']));
+            $event->load(['category', 'languages', 'organizer:id,name,email']);
+            $event->setAttribute('orders_to_refund', $toRefund);
+
+            return response()->json($event);
+        });
+    }
+
+    // PATCH /api/v1/admin/events/{id}/documents/{documentId}/status  { status, reason }
+    // Statut d'un justificatif : pending, verified ou rejected. Le motif est obligatoire pour rejeter.
+    // Chaque décision est enregistrée dans l'historique de modération (document_verified, document_rejected, document_pending).
+    public function updateDocumentStatus(Request $request, $id, $documentId)
+    {
+        $data = $request->validate([
+            'status' => ['required', Rule::in(EventDocument::STATUSES)],
+            'reason' => 'required_if:status,rejected|nullable|string|max:2000',
+        ]);
+
+        return DB::transaction(function () use ($request, $id, $documentId, $data) {
+            $event = Event::where('status', '!=', 'draft')->find($id);
+
+            $document = $event
+                ? EventDocument::lockForUpdate()->where('id', $documentId)->where('event_id', $event->id)->first()
+                : null;
+
+            if (!$document) {
+                return response()->json(['message' => 'Justificatif introuvable.'], 404);
+            }
+
+            $reason = $data['status'] === 'rejected' ? $data['reason'] : null;
+            $back = $data['status'] === 'pending';
+
+            $document->update([
+                'status'        => $data['status'],
+                'status_reason' => $reason,
+                // Retour à « pending » : la décision précédente est effacée (elle reste dans l'historique)
+                'reviewed_by'   => $back ? null : $request->user()->id,
+                'reviewed_at'   => $back ? null : now(),
+            ]);
+
+            EventModerationLog::create([
+                'event_id'    => $event->id,
+                'admin_id'    => $request->user()->id,
+                'action'      => 'document_' . $data['status'],
+                'document_id' => $document->id,
+                'reason'      => $reason,
+            ]);
+
+            return response()->json($document->refresh()->apiData());
         });
     }
 

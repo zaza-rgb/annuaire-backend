@@ -9,13 +9,16 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Validation\Rule;
 
-// Justificatifs d'un événement : réservés à l'organisateur propriétaire.
+// Justificatifs d'un événement : réservés au compte propriétaire (Organisateur ou Entreprise).
 // Les fichiers sont sur le disque privé « local » (pas de lien public, php artisan storage:link ne les expose pas).
-// L'accès de l'administrateur (avec journal) est prévu au lot E.
+// Chaque justificatif a un type (affiche, lieu, identité…) et un statut donné par l'administrateur
+// (pending, verified, rejected) ; un nouvel envoi est toujours « pending ».
 class EventDocumentController extends Controller
 {
-    private const MAX_DOCUMENTS = 5;
+    // 10 au maximum : un justificatif par type annoncé, avec de la marge pour les pièces en plusieurs fichiers
+    private const MAX_DOCUMENTS = 10;
 
     // Statuts où un justificatif peut être supprimé : l'organisateur est en train de préparer
     // ou de corriger son dossier. Pendant la revue (pending), une fois approuvé ou dépublié,
@@ -32,21 +35,23 @@ class EventDocumentController extends Controller
         }
 
         return response()->json(
-            EventDocument::where('event_id', $event->id)->orderBy('id')->get()->map(fn ($d) => $this->present($d))->values()
+            EventDocument::where('event_id', $event->id)->orderBy('id')->get()->map(fn ($d) => $d->apiData())->values()
         );
     }
 
-    // Envoyer un justificatif (PDF, JPG ou PNG, 5 Mo au maximum, 5 par événement).
+    // Envoyer un justificatif (PDF, JPG ou PNG, 5 Mo au maximum, 10 par événement).
+    // Champ type facultatif pour l'instant (« other » par défaut) : le front actuel ne l'envoie pas encore.
     // Aucun blocage e-mail / sécurité / profil et aucun changement de statut : un justificatif
     // n'est pas publié, il sert à la revue de l'administrateur.
     public function store(Request $request, $id)
     {
-        $request->validate([
+        $data = $request->validate([
             'document' => 'required|file|mimes:pdf,jpg,jpeg,png|max:5120',
+            'type'     => ['sometimes', 'nullable', Rule::in(EventDocument::TYPES)],
         ]);
 
         // Transaction + verrou sur l'événement : deux envois simultanés ne dépassent pas 5 justificatifs.
-        return DB::transaction(function () use ($request, $id) {
+        return DB::transaction(function () use ($request, $id, $data) {
             $event = Event::lockForUpdate()->find($id);
 
             if (!$event) {
@@ -76,6 +81,8 @@ class EventDocumentController extends Controller
 
             $document = EventDocument::create([
                 'event_id'      => $event->id,
+                'type'          => $data['type'] ?? 'other',
+                'status'        => 'pending',
                 'original_name' => $this->cleanName($file->getClientOriginalName()),
                 // Nom aléatoire sur le disque privé ; le nom d'origine reste en base pour le téléchargement
                 'file_path'     => $file->store('event-documents', 'local'),
@@ -84,7 +91,7 @@ class EventDocumentController extends Controller
                 'size'          => $file->getSize(),
             ]);
 
-            return response()->json($this->present($document), 201);
+            return response()->json($document->refresh()->apiData(), 201);
         });
     }
 
@@ -170,16 +177,5 @@ class EventDocumentController extends Controller
         $clean = trim(mb_substr($clean, 0, 255));
 
         return $clean !== '' ? $clean : 'document';
-    }
-
-    private function present(EventDocument $document): array
-    {
-        return [
-            'id'            => $document->id,
-            'original_name' => $document->original_name,
-            'mime_type'     => $document->mime_type,
-            'size'          => $document->size,
-            'created_at'    => $document->created_at?->format('Y-m-d H:i:s'),
-        ];
     }
 }

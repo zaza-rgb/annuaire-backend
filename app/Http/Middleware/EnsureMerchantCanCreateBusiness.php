@@ -8,7 +8,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Lot C : un commerçant ne peut créer une fiche que si son e-mail est vérifié
- * et si son profil est complet (Google Authenticator reste facultatif).
+ * et si son profil est complet.
  * Sinon : 403 « verification_required » avec la liste de ce qui manque.
  */
 class EnsureMerchantCanCreateBusiness

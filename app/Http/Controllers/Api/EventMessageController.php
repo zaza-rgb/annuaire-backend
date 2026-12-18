@@ -37,7 +37,8 @@ class EventMessageController extends Controller
 
         $registeredIds = EventRegistration::where('event_id', $event->id)
             ->where('status', 'registered')
-            ->pluck('user_id');
+            ->pluck('user_id')
+            ->filter();
 
         $recipientIds = User::whereIn('id', $registeredIds)
             ->where('status', 'active')

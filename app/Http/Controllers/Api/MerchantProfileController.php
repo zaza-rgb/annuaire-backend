@@ -30,15 +30,15 @@ class MerchantProfileController extends Controller
         }
 
         $data = $request->validate([
-            'phone' => ['sometimes', 'required', 'regex:/^\+55\d{10,11}$/'],
-            'whatsapp' => ['sometimes', 'nullable', 'regex:/^\+55\d{10,11}$/'],
+            'phone' => ['sometimes', 'required', 'regex:/^\+55[1-9]{2}\d{8,9}$/'],
+            'whatsapp' => ['sometimes', 'nullable', 'regex:/^\+55[1-9]{2}\d{8,9}$/'],
             'city' => ['sometimes', 'required', 'string', 'max:100'],
             'seller_type' => ['sometimes', 'required', Rule::in(MerchantProfile::TYPES)],
             'tax_id' => ['sometimes', 'nullable', 'string', 'max:20'],
             'description' => ['sometimes', 'nullable', 'string', 'max:1000'],
         ], [
-            'phone.regex' => 'Le numéro doit commencer par +55 suivi de 10 ou 11 chiffres.',
-            'whatsapp.regex' => 'Le numéro WhatsApp doit commencer par +55 suivi de 10 ou 11 chiffres.',
+            'phone.regex' => 'Entrez un numéro brésilien valide (DDD puis numéro).',
+            'whatsapp.regex' => 'Entrez un numéro WhatsApp brésilien valide (DDD puis numéro).',
         ]);
 
         $user = $request->user();

@@ -4,6 +4,7 @@ namespace App\Http\Controllers\Api;
 
 use App\Http\Controllers\Controller;
 use App\Models\Event;
+use App\Models\EventOrder;
 use App\Models\EventRegistration;
 use Illuminate\Http\Request;
 use Illuminate\Support\Arr;
@@ -14,7 +15,9 @@ use Illuminate\Validation\ValidationException;
 
 class EventController extends Controller
 {
-    private const PHONE_REGEX = 'regex:/^\+55\d{10,11}$/';
+    private const CURRENCIES = ['BRL', 'EUR', 'USD', 'XOF'];
+
+    private const PHONE_REGEX = 'regex:/^\+[1-9]\d{6,14}$/';
 
     // Après une décision de l'administrateur, l'organisateur corrige puis renvoie en validation
     private const TO_FIX = ['rejected', 'complement_requested', 'unpublished'];
@@ -33,6 +36,7 @@ class EventController extends Controller
             'lat'               => 'nullable|numeric|between:-90,90|required_with:lng,radius',
             'lng'               => 'nullable|numeric|between:-180,180|required_with:lat,radius',
             'radius'            => 'nullable|numeric|min:0.1|max:100|required_with:lat,lng',
+            'format'            => ['sometimes', Rule::in(Event::FORMATS)],
             'per_page'          => 'sometimes|integer|min:1|max:50',
         ]);
 
@@ -48,6 +52,10 @@ class EventController extends Controller
 
         if (isset($data['event_category_id'])) {
             $query->where('event_category_id', $data['event_category_id']);
+        }
+
+        if (isset($data['format'])) {
+            $query->where('format', $data['format']);
         }
 
         if (isset($data['date_from'])) {
@@ -76,9 +84,14 @@ class EventController extends Controller
 
         return $query->orderBy('starts_at')
             ->paginate($data['per_page'] ?? 20)
-            ->through(fn (Event $event) => $nearby
-                ? array_merge($this->present($event), ['distance_km' => round($event->distance_km, 1)])
-                : $this->present($event));
+            ->through(function (Event $event) use ($nearby) {
+                $userId = request()->user('sanctum')?->id;
+                $data = $this->present($event) + [
+                    'is_own' => $userId !== null && (int) $userId === (int) $event->organizer_id,
+                ];
+
+                return $nearby ? $data + ['distance_km' => round($event->distance_km, 1)] : $data;
+            });
     }
 
     // Fiche publique : seulement un événement approuvé.
@@ -90,7 +103,12 @@ class EventController extends Controller
             return response()->json(['message' => 'Événement introuvable.'], 404);
         }
 
-        return response()->json($this->present($event));
+        // is_own : la personne connectée est l'organisateur de cet événement.
+        $user = request()->user('sanctum');
+
+        return response()->json($this->present($event) + [
+            'is_own' => $user !== null && (int) $user->id === (int) $event->organizer_id,
+        ]);
     }
 
     // Création. Avec "draft": true, seul le titre est obligatoire et l'événement
@@ -102,7 +120,10 @@ class EventController extends Controller
     public function store(Request $request)
     {
         $isDraft = $request->boolean('draft');
-        $online = $request->boolean('is_online');
+        // Format : présentiel (par défaut), en ligne ou hybride. L'ancien champ is_online est encore lu.
+        $format = $this->requestedFormat($request) ?? 'in_person';
+        $needsVenue = Event::formatNeedsVenue($format);
+        $needsUrl = Event::formatNeedsOnlineUrl($format);
         $unlimited = $request->boolean('unlimited_capacity');
         // Sans le champ, l'inscription est obligatoire (même valeur par défaut que le front)
         $registrationRequired = $request->has('registration_required')
@@ -122,15 +143,18 @@ class EventController extends Controller
             'latitude'              => 'nullable|numeric|between:-90,90',
             'longitude'             => 'nullable|numeric|between:-180,180',
             'photo'                 => 'nullable|image|mimes:jpg,jpeg,png,webp|max:4096', // PHOTO
-            'is_online'             => 'sometimes|boolean',
+            'format'                => ['sometimes', Rule::in(Event::FORMATS)],
+            'is_online'             => 'sometimes|boolean', // ancien champ, remplacé par format
             'online_url'            => ['nullable', 'url', 'max:500'],
             'country_code'          => 'sometimes|string|size:2',
             'registration_required' => 'sometimes|boolean',
             'unlimited_capacity'    => 'sometimes|boolean',
+            'is_free'               => 'sometimes|boolean',
+            'currency'              => ['sometimes', Rule::in(self::CURRENCIES)],
             'contact_email'         => 'nullable|email|max:150',
             'contact_phone'         => $phoneRule,
             'contact_whatsapp'      => $phoneRule,
-        ];
+        ] + self::infoRules(false);
 
         if ($isDraft) {
             $rules += [
@@ -150,20 +174,41 @@ class EventController extends Controller
                 'language_ids.*'    => 'integer|exists:languages,id',
                 'starts_at'         => 'required|date|after:now',
                 'ends_at'           => 'required|date|after:starts_at',
-                'city'              => [Rule::requiredIf(!$online), 'nullable', 'string', 'max:100'],
-                'address'           => [Rule::requiredIf(!$online), 'nullable', 'string', 'max:255'],
+                'city'              => [Rule::requiredIf($needsVenue), 'nullable', 'string', 'max:100'],
+                'address'           => [Rule::requiredIf($needsVenue), 'nullable', 'string', 'max:255'],
                 'capacity'          => [Rule::requiredIf($capacityRequired), 'nullable', 'integer', 'min:1', 'max:100000'],
             ];
-            $rules['online_url'] = [Rule::requiredIf($online), 'nullable', 'url', 'max:500'];
+            $rules['online_url'] = [Rule::requiredIf($needsUrl), 'nullable', 'url', 'max:500'];
         }
 
         $data = $request->validate($rules);
+
+        // Gratuit ou payant (gratuit par défaut). Un événement payant a des billets : il se crée d'abord en brouillon.
+        $isFree = $request->has('is_free') ? $request->boolean('is_free') : true;
+        if (!$isFree && !$isDraft) {
+            throw ValidationException::withMessages([
+                'is_free' => ["Un événement payant s'enregistre d'abord en brouillon : ajoutez ensuite ses billets, puis envoyez-le en validation."],
+            ]);
+        }
+        if (!$isFree && !$registrationRequired) {
+            throw ValidationException::withMessages([
+                'registration_required' => ['Un événement payant exige une inscription (billet).'],
+            ]);
+        }
 
         // Brouillon : si les deux dates sont données, la fin doit venir après le début.
         if ($isDraft && !empty($data['starts_at']) && !empty($data['ends_at'])
             && Carbon::parse($data['ends_at'])->lte(Carbon::parse($data['starts_at']))) {
             throw ValidationException::withMessages([
                 'ends_at' => ['La fin doit être après le début.'],
+            ]);
+        }
+
+        // Lot I : la date limite d'inscription ne peut pas dépasser la fin de l'événement.
+        if (!empty($data['registration_deadline']) && !empty($data['ends_at'])
+            && Carbon::parse($data['registration_deadline'])->gt(Carbon::parse($data['ends_at']))) {
+            throw ValidationException::withMessages([
+                'registration_deadline' => ["La date limite d'inscription doit être avant la fin de l'événement."],
             ]);
         }
 
@@ -178,13 +223,17 @@ class EventController extends Controller
                 'city', 'address', 'latitude', 'longitude',
                 'online_url', 'contact_email', 'contact_phone', 'contact_whatsapp',
             ]),
+            Arr::only($data, Event::INFO_FIELDS),
             [
-                'is_online'             => $online,
+                'format'                => $format,
                 'registration_required' => $registrationRequired,
+                'is_free'               => $isFree,
+                // Les organisateurs sont au Brésil : une seule devise
+                'currency'              => 'BRL',
                 // Places illimitées : capacity reste vide, même si un nombre est envoyé
                 'unlimited_capacity'    => $unlimited,
                 'capacity'              => $unlimited ? null : ($data['capacity'] ?? null),
-                'country_code'          => strtoupper($data['country_code'] ?? 'BR'),
+                'country_code'          => 'BR',
                 'photo_path'            => $photoPath, // PHOTO
                 'organizer_id'          => $request->user()->id,
                 // Le statut est fixé par le serveur : brouillon, ou en attente de l'admin.
@@ -254,14 +303,17 @@ class EventController extends Controller
             'capacity'              => 'sometimes|nullable|integer|min:1|max:100000',
             'unlimited_capacity'    => 'sometimes|boolean',
             'photo'                 => 'sometimes|image|mimes:jpg,jpeg,png,webp|max:4096', // PHOTO
-            'is_online'             => 'sometimes|boolean',
+            'format'                => ['sometimes', Rule::in(Event::FORMATS)],
+            'is_online'             => 'sometimes|boolean', // ancien champ, remplacé par format
             'online_url'            => 'sometimes|nullable|url|max:500',
             'country_code'          => 'sometimes|string|size:2',
             'registration_required' => 'sometimes|boolean',
+            'is_free'               => 'sometimes|boolean',
+            'currency'              => ['sometimes', Rule::in(self::CURRENCIES)],
             'contact_email'         => 'sometimes|nullable|email|max:150',
             'contact_phone'         => ['sometimes', 'nullable', self::PHONE_REGEX],
             'contact_whatsapp'      => ['sometimes', 'nullable', self::PHONE_REGEX],
-        ]);
+        ] + self::infoRules(true));
 
         if (empty($data)) {
             return response()->json(['message' => 'Aucun champ à modifier.'], 422);
@@ -269,10 +321,17 @@ class EventController extends Controller
 
         // Les booléens sont lus par $request->boolean() : en multipart, "false" arrive en texte
         // et le cast d'Eloquent le prendrait pour vrai.
-        foreach (['is_online', 'registration_required', 'unlimited_capacity'] as $flag) {
+        foreach (['registration_required', 'unlimited_capacity', 'is_free'] as $flag) {
             if (array_key_exists($flag, $data)) {
                 $data[$flag] = $request->boolean($flag);
             }
+        }
+
+        // Format : le champ format, sinon l'ancien is_online ; is_online n'est jamais enregistré tel quel.
+        $newFormat = $this->requestedFormat($request);
+        unset($data['is_online']);
+        if ($newFormat !== null) {
+            $data['format'] = $newFormat;
         }
 
         // Places illimitées : capacity est vidée, même si un nombre est envoyé en même temps.
@@ -288,6 +347,15 @@ class EventController extends Controller
         if ($expiredDraft && $end && $end->isPast()) {
             throw ValidationException::withMessages([
                 'ends_at' => ['La date de fin de ce brouillon est passée : indique une nouvelle date de fin à venir.'],
+            ]);
+        }
+
+        $deadline = array_key_exists('registration_deadline', $data)
+            ? ($data['registration_deadline'] ? Carbon::parse($data['registration_deadline']) : null)
+            : $event->registration_deadline;
+        if ($deadline && $end && $deadline->gt($end)) {
+            throw ValidationException::withMessages([
+                'registration_deadline' => ["La date limite d'inscription doit être avant la fin de l'événement."],
             ]);
         }
 
@@ -322,9 +390,11 @@ class EventController extends Controller
         $event->fill(Arr::only($data, [
             'title', 'description', 'event_category_id', 'starts_at', 'ends_at',
             'city', 'address', 'latitude', 'longitude', 'capacity',
-            'is_online', 'online_url', 'registration_required',
+            'format', 'online_url', 'registration_required', 'is_free',
             'contact_email', 'contact_phone', 'contact_whatsapp',
         ]));
+        // Lot I : ces informations ne demandent pas de nouvelle validation de l'administrateur
+        $event->fill(Arr::only($data, Event::INFO_FIELDS));
 
         // Un nombre de places précis remplace « illimitées » ; « illimitées » vide capacity (voir plus haut).
         if (array_key_exists('unlimited_capacity', $data)) {
@@ -333,15 +403,29 @@ class EventController extends Controller
             $event->unlimited_capacity = false;
         }
 
-        if (isset($data['country_code'])) {
-            $event->country_code = strtoupper($data['country_code']);
+        // Pays et devise ne sont plus modifiables : les anciens événements gardent les leurs
+
+        // Gratuit -> payant : seulement depuis un brouillon (les billets s'ajoutent avant l'envoi en validation).
+        // Payant -> gratuit : possible partout, les billets sont supprimés à l'enregistrement.
+        if ($event->isDirty('is_free') && !$event->is_free && $event->getOriginal('is_free')) {
+            if ($event->status !== 'draft') {
+                throw ValidationException::withMessages([
+                    'is_free' => ["Le passage à un événement payant n'est possible que depuis un brouillon : dupliquez l'événement en brouillon, puis ajoutez ses billets."],
+                ]);
+            }
         }
+        if (!$event->is_free && !$event->registration_required) {
+            throw ValidationException::withMessages([
+                'registration_required' => ['Un événement payant exige une inscription (billet).'],
+            ]);
+        }
+        $switchedToFree = $event->isDirty('is_free') && $event->is_free;
 
         // Revalidation par l'administrateur : événement refusé, à compléter ou dépublié qui est modifié, ou événement
-        // approuvé dont le titre, la description, la ville, l'adresse, le lien en ligne, l'inscription obligatoire ou la photo changent.
+        // approuvé dont le titre, la description, la ville, l'adresse, le format, le lien en ligne, l'inscription obligatoire ou la photo changent.
         $resubmit = in_array($event->status, self::TO_FIX, true)
             || ($event->status === 'approved' && (
-                $event->isDirty(['title', 'description', 'city', 'address', 'is_online', 'online_url', 'registration_required'])
+                $event->isDirty(['title', 'description', 'country_code', 'city', 'address', 'format', 'online_url', 'registration_required', 'is_free'])
                 || $request->hasFile('photo')
             ));
 
@@ -373,6 +457,10 @@ class EventController extends Controller
         }
 
         $event->save();
+
+        if ($switchedToFree) {
+            $event->tickets()->delete();
+        }
 
         // PHOTO : l'ancienne image est supprimée seulement après l'enregistrement
         if ($oldPhoto && $oldPhoto !== $event->photo_path) {
@@ -417,11 +505,48 @@ class EventController extends Controller
         // Mêmes champs obligatoires que la création directe ; le début doit être à venir.
         $this->checkComplete($event, $event->languages()->count(), true);
 
+        // Premier événement payant : une preuve du lieu est exigée avant la revue
+        if ($missing = $this->venueProofMissing($event)) {
+            return $missing;
+        }
+
         $event->status = 'pending';
         $event->moderation_reason = null;
         $event->save();
 
         return response()->json($event->load(['category', 'languages']));
+    }
+
+    // Premier événement payant en présentiel ou hybride : au moins un justificatif « venue » (réservation ou
+    // autorisation du lieu) qui n'est pas rejeté. Un organisateur qui a déjà un événement payant publié en est dispensé.
+    // Le contrôle du contenu reste fait par l'administrateur dans la fiche de revue.
+    private function venueProofMissing(Event $event)
+    {
+        if ($event->is_free || !Event::formatNeedsVenue($event->format)) {
+            return null;
+        }
+
+        $hadPaidEvent = Event::where('organizer_id', $event->organizer_id)
+            ->where('id', '!=', $event->id)
+            ->where('is_free', false)
+            ->where('status', 'approved')
+            ->exists();
+        if ($hadPaidEvent) {
+            return null;
+        }
+
+        $hasProof = $event->documents()->where('type', 'venue')->where('status', '!=', 'rejected')->exists();
+        if ($hasProof) {
+            return null;
+        }
+
+        $message = "Pour votre premier événement payant, ajoutez une preuve du lieu (réservation ou autorisation) dans les justificatifs.";
+
+        return response()->json([
+            'message' => $message,
+            'code'    => 'venue_document_required',
+            'errors'  => ['documents' => [$message]],
+        ], 422);
     }
 
     // Annulation par l'organisateur propriétaire.
@@ -448,6 +573,13 @@ class EventController extends Controller
         $event->status = 'cancelled';
         $event->save();
 
+        // Les billets déjà payés doivent être remboursés : ils passent à « À rembourser »
+        // (page admin « Ventes »), et l'admin rembourse avec le bouton « Rembourser ».
+        EventOrder::where('event_id', $event->id)->where('status', 'paid')->update(['status' => 'to_refund']);
+
+        // Prévient les autres inscrits (gratuits ou sans paiement) ; une panne d'e-mail n'annule pas l'annulation
+        rescue(fn () => \App\Services\EventCancellationNotifier::notify($event));
+
         return response()->json($event->load(['category', 'languages']));
     }
 
@@ -461,7 +593,7 @@ class EventController extends Controller
         ]);
 
         $query = Event::where('organizer_id', $request->user()->id)
-            ->with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
+            ->with(['category.translations', 'languages', 'organizer:id,name,role', 'organizer.organizerProfile', 'organizer.merchantProfile', 'photos'])
             ->withCount([
                 'registrations as registered_count' => fn ($q) => $q->where('status', 'registered'),
                 'registrations as checked_in_count' => fn ($q) => $q->where('status', 'registered')->whereNotNull('checked_in_at'),
@@ -482,7 +614,7 @@ class EventController extends Controller
     // en forme complète : sert au formulaire pour rouvrir un brouillon et à l'affichage du motif d'un refus.
     public function organizerShow(Request $request, $id)
     {
-        $event = Event::with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
+        $event = Event::with(['category.translations', 'languages', 'organizer:id,name,role', 'organizer.organizerProfile', 'organizer.merchantProfile', 'photos'])
             ->withCount([
                 'registrations as registered_count' => fn ($q) => $q->where('status', 'registered'),
                 'registrations as checked_in_count' => fn ($q) => $q->where('status', 'registered')->whereNotNull('checked_in_at'),
@@ -551,7 +683,7 @@ class EventController extends Controller
     private function publicQuery()
     {
         return Event::where('status', 'approved')
-            ->with(['category.translations', 'languages', 'organizer:id,name', 'organizer.organizerProfile', 'photos'])
+            ->with(['category.translations', 'languages', 'organizer:id,name,role', 'organizer.organizerProfile', 'organizer.merchantProfile', 'photos'])
             ->withCount(['registrations as registered_count' => fn ($q) => $q->where('status', 'registered')]);
     }
 
@@ -595,11 +727,11 @@ class EventController extends Controller
             $errors['ends_at'] = ['La fin doit être après le début.'];
         }
 
-        if ((bool) $event->is_online) {
-            if (blank($event->online_url)) {
-                $errors['online_url'] = ['Le lien de l\'événement en ligne est obligatoire.'];
-            }
-        } else {
+        // Présentiel : ville et adresse. En ligne : lien. Hybride : les trois.
+        if (Event::formatNeedsOnlineUrl($event->format) && blank($event->online_url)) {
+            $errors['online_url'] = ['Le lien de l\'événement en ligne est obligatoire.'];
+        }
+        if (Event::formatNeedsVenue($event->format)) {
             if (blank($event->city)) {
                 $errors['city'] = ['La ville est obligatoire.'];
             }
@@ -611,6 +743,16 @@ class EventController extends Controller
         // Le nombre de places n'est exigé que si l'inscription est obligatoire et les places non illimitées.
         if ($event->registration_required && !$event->unlimited_capacity && !$event->capacity) {
             $errors['capacity'] = ['Le nombre de places est obligatoire.'];
+        }
+
+        // Événement payant : inscription obligatoire et au moins un billet.
+        if (!$event->is_free) {
+            if (!$event->registration_required) {
+                $errors['registration_required'] = ['Un événement payant exige une inscription (billet).'];
+            }
+            if (!$event->tickets()->exists()) {
+                $errors['tickets'] = ['Ajoutez au moins un billet : un événement payant en a besoin.'];
+            }
         }
 
         if ($errors !== []) {
@@ -627,7 +769,7 @@ class EventController extends Controller
         ], 409);
     }
 
-    // Même réponse que le middleware EnsureOrganizerCanSubmit
+    // Même réponse que le middleware EnsureOrganizerCanSubmit (organisateur et compte Entreprise)
     private function verificationRequired(array $missing)
     {
         return response()->json([
@@ -651,7 +793,9 @@ class EventController extends Controller
             'title'                 => $event->title,
             'description'           => $event->description,
             'photo_path'            => $event->photo_path,
-            'is_online'             => (bool) $event->is_online,
+            'format'                => $event->format,
+            // Ancien champ gardé le temps d'adapter le front : vrai seulement pour un événement 100 % en ligne
+            'is_online'             => $event->format === 'online',
             'online_url'            => ($owner || !$registrationRequired) ? $event->online_url : null,
             'country_code'          => $event->country_code,
             'city'                  => $event->city,
@@ -663,6 +807,9 @@ class EventController extends Controller
             'capacity'              => $event->capacity,
             'unlimited_capacity'    => (bool) $event->unlimited_capacity,
             'registration_required' => $registrationRequired,
+            'is_free'               => (bool) $event->is_free,
+            'currency'              => $event->currency,
+            'tickets'               => $event->is_free ? [] : $event->tickets->map->present()->values(),
             'registered_count'      => $event->registered_count,
             'places_left'           => ($registrationRequired && $event->capacity !== null)
                 ? max(0, $event->capacity - $event->registered_count)
@@ -672,6 +819,8 @@ class EventController extends Controller
                 : null,
             'languages'             => $event->languages->map(fn ($l) => ['id' => $l->id, 'code' => $l->code, 'name' => $l->name])->values(),
             // Galerie : 5 photos au maximum, de la plus ancienne à la plus récente (l'affiche est photo_path)
+            // Lot I : informations de la page de l'événement
+            'info'                  => collect(Event::INFO_FIELDS)->mapWithKeys(fn ($f) => [$f => $f === 'registration_deadline' ? $event->registration_deadline?->format('Y-m-d H:i:s') : $event->{$f}])->all(),
             'photos'                => $event->photos->map(fn ($p) => ['id' => $p->id, 'file_path' => $p->file_path])->values(),
             'organizer'             => $this->presentOrganizer($event),
         ];
@@ -690,17 +839,58 @@ class EventController extends Controller
         return $data;
     }
 
-    // Organisateur : profil public seulement (ni telephone, ni WhatsApp, ni e-mail)
+    // Organisateur : profil public seulement (ni téléphone, ni WhatsApp, ni e-mail).
+    // host_type : « organizer » (compte Organisateur) ou « business » (compte Entreprise).
+    // Pour une Entreprise, organization_name, organizer_type et logo_url sont vides : son profil n'a pas ces champs.
     private function presentOrganizer(Event $event): array
     {
-        $profile = $event->organizer->organizerProfile;
+        $user = $event->organizer;
+        $isOrganizer = $user->role === 'organizer';
+        $profile = $isOrganizer ? $user->organizerProfile : $user->merchantProfile;
 
         return [
-            'name'              => $event->organizer->name,
-            'organization_name' => $profile?->organization_name,
-            'organizer_type'    => $profile?->organizer_type,
+            'host_type'         => $isOrganizer ? 'organizer' : 'business',
+            'name'              => $user->name,
+            'organization_name' => $isOrganizer ? $profile?->organization_name : null,
+            'organizer_type'    => $isOrganizer ? $profile?->organizer_type : null,
             'city'              => $profile?->city,
-            'logo_url'          => $profile?->logo_url,
+            'logo_url'          => $isOrganizer ? $profile?->logo_url : null,
         ];
+    }
+
+    // Règles de validation des informations du lot I (toutes facultatives).
+    // $partial : modification (« sometimes »), sinon création.
+    private static function infoRules(bool $partial): array
+    {
+        $p = $partial ? 'sometimes|' : '';
+
+        return [
+            'official_website'      => $p . 'nullable|url|max:500',
+            'target_audience'       => $p . 'nullable|string|max:255',
+            'access_conditions'     => $p . 'nullable|string|max:1000',
+            'min_age'               => $p . 'nullable|integer|min:0|max:99',
+            'registration_deadline' => $p . 'nullable|date',
+            'program'               => $p . 'nullable|string|max:5000',
+            'transport_info'        => $p . 'nullable|string|max:1000',
+            'accommodation_info'    => $p . 'nullable|string|max:1000',
+            'catering_info'         => $p . 'nullable|string|max:1000',
+            'accessibility_info'    => $p . 'nullable|string|max:1000',
+            'refund_policy'         => $p . 'nullable|string|max:1000',
+        ];
+    }
+
+    // Format demandé : le champ format, sinon l'ancien booléen is_online (vrai = en ligne, faux = présentiel).
+    // null si la requête ne parle pas du format.
+    private function requestedFormat(Request $request): ?string
+    {
+        if ($request->filled('format')) {
+            return (string) $request->input('format');
+        }
+
+        if ($request->has('is_online')) {
+            return $request->boolean('is_online') ? 'online' : 'in_person';
+        }
+
+        return null;
     }
 }

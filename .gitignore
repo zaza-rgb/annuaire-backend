@@ -35,3 +35,8 @@ Thumbs.db
 /tests_ligne*.ps1
 /migrations.txt
 /models.txt
+*.bak*
+*.avant-*
+backup-lot-f/
+tests-lot-e-f*.ps1
+documentation_afroponte/

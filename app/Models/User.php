@@ -14,9 +14,7 @@ use Laravel\Sanctum\HasApiTokens;
 #[Fillable(['name', 'email', 'password',
     'phone',
     'language_id',])]
-#[Hidden(['password', 'remember_token',
-    'two_factor_secret', 'two_factor_recovery_codes', 'two_factor_last_step',
-    'two_factor_confirmed_at'])]
+#[Hidden(['password', 'remember_token'])]
 class User extends Authenticatable implements MustVerifyEmail
 {
     /** @use HasFactory<UserFactory> */
@@ -32,10 +30,6 @@ class User extends Authenticatable implements MustVerifyEmail
         return [
             'email_verified_at' => 'datetime',
             'password' => 'hashed',
-            'two_factor_secret' => 'encrypted',
-            'two_factor_recovery_codes' => 'encrypted:array',
-            'two_factor_confirmed_at' => 'datetime',
-            'two_factor_last_step' => 'integer',
         ];
     }
 
@@ -51,40 +45,21 @@ class User extends Authenticatable implements MustVerifyEmail
         return $this->status === 'active' || $this->isPendingOrganizer();
     }
 
-    /** Google Authenticator est activé quand le premier code a été confirmé. */
-    public function hasTwoFactorEnabled(): bool
-    {
-        return $this->two_factor_confirmed_at !== null;
-    }
-
-    /** Code par e-mail à chaque connexion : commerçants et organisateurs, sauf s'ils ont activé Google Authenticator. */
+    /**
+     * Code à 6 chiffres envoyé par e-mail à chaque connexion : commerçants (Entreprise) et organisateurs.
+     * L'administrateur aussi si TWO_FACTOR_EMAIL_ADMIN=true.
+     */
     public function usesEmailTwoFactor(): bool
     {
-        return (bool) config('afroponte.two_factor_email_enabled')
-            && in_array($this->role, ['merchant', 'organizer'], true)
-            && ! $this->hasTwoFactorEnabled();
-    }
-
-    /** Deuxième étape demandée à la connexion : 'totp' (Google Authenticator), 'email' ou null. */
-    public function loginSecondFactor(): ?string
-    {
-        if ($this->hasTwoFactorEnabled()) {
-            return 'totp';
+        if (! config('afroponte.two_factor_email_enabled')) {
+            return false;
         }
 
-        return $this->usesEmailTwoFactor() ? 'email' : null;
-    }
+        if ($this->role === 'admin') {
+            return (bool) config('afroponte.two_factor_email_admin');
+        }
 
-    /** Une double authentification est-elle en place ? (exigé pour qu'un organisateur soumette un événement) */
-    public function hasSecondFactor(): bool
-    {
-        return $this->loginSecondFactor() !== null;
-    }
-
-    /** Google Authenticator : réservé aux commerçants, organisateurs et administrateurs (pas aux visiteurs ni aux particuliers). */
-    public function canUseTwoFactor(): bool
-    {
-        return in_array($this->role, ['merchant', 'organizer', 'admin'], true);
+        return in_array($this->role, ['merchant', 'organizer'], true);
     }
 
     /**
@@ -106,19 +81,15 @@ class User extends Authenticatable implements MustVerifyEmail
     }
 
     /**
-     * Ce qui manque pour soumettre un événement (lot B) : 'email', 'second_factor', 'profile'.
-     * Liste vide = l'organisateur peut soumettre.
+     * Ce qui manque pour soumettre un événement (lot B, étendu au compte Entreprise au lot H) :
+     * 'email', 'profile'. Liste vide = le compte peut soumettre.
      */
     public function missingForSubmission(): array
     {
         $missing = [];
 
-        if (! $this->hasVerifiedEmail()) {
+        if (config('verification.require_email') && ! $this->hasVerifiedEmail()) {
             $missing[] = 'email';
-        }
-
-        if (! $this->hasSecondFactor()) {
-            $missing[] = 'second_factor';
         }
 
         if (! $this->hasCompleteProfile()) {
@@ -131,7 +102,6 @@ class User extends Authenticatable implements MustVerifyEmail
     /**
      * Ce qui manque pour créer une fiche (lot C) : 'email', 'profile'.
      * Seuls les commerçants sont concernés : liste vide pour les autres rôles.
-     * Google Authenticator reste facultatif.
      */
     public function missingForBusiness(): array
     {
@@ -141,7 +111,7 @@ class User extends Authenticatable implements MustVerifyEmail
 
         $missing = [];
 
-        if (! $this->hasVerifiedEmail()) {
+        if (config('verification.require_email') && ! $this->hasVerifiedEmail()) {
             $missing[] = 'email';
         }
 
@@ -150,6 +120,24 @@ class User extends Authenticatable implements MustVerifyEmail
         }
 
         return $missing;
+    }
+
+    /** Comptes qui peuvent créer et gérer des événements : Organisateur et Entreprise (rôle merchant). */
+    public const EVENT_HOST_ROLES = ['organizer', 'merchant'];
+
+    public function canHostEvents(): bool
+    {
+        return in_array($this->role, self::EVENT_HOST_ROLES, true);
+    }
+
+    /** Profil qui accompagne les événements : profil Organisateur ou profil Entreprise. */
+    public function hostProfile(): OrganizerProfile|MerchantProfile|null
+    {
+        return match ($this->role) {
+            'organizer' => $this->organizerProfile,
+            'merchant'  => $this->merchantProfile,
+            default     => null,
+        };
     }
 
     public function organizerProfile()
@@ -172,10 +160,8 @@ class User extends Authenticatable implements MustVerifyEmail
             $this->only(['id', 'name', 'email', 'phone', 'role', 'status', 'language_id']),
             [
                 'email_verified' => $this->hasVerifiedEmail(),
-                'two_factor_available' => $this->canUseTwoFactor(),   // Google Authenticator possible
-                'two_factor_enabled' => $this->hasTwoFactorEnabled(), // Google Authenticator activé
-                'two_factor_method' => $this->loginSecondFactor(),    // 'totp', 'email' ou null
-                'second_factor_active' => $this->hasSecondFactor(),
+                'email_verification_required' => (bool) config('verification.require_email'),
+                'two_factor_method' => $this->usesEmailTwoFactor() ? 'email' : null,
                 'profile_complete' => $this->hasCompleteProfile(),
             ]
         );

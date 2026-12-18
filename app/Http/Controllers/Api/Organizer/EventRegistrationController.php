@@ -32,7 +32,7 @@ class EventRegistrationController extends Controller
             'checked_in_count' => $registrations->whereNotNull('checked_in_at')->count(),
             'registrations'    => $registrations->map(fn ($r) => [
                 'id'            => $r->id,
-                'user'          => ['id' => $r->user->id, 'name' => $r->user->name],
+                'user'          => ['id' => $r->user?->id, 'name' => $r->full_name ?? $r->user?->name],
                 'entry_code'    => $r->entry_code,
                 'checked_in_at' => $r->checked_in_at?->format('Y-m-d H:i:s'),
             ])->values(),
@@ -92,9 +92,64 @@ class EventRegistrationController extends Controller
 
         return response()->json([
             'message'       => 'Présence enregistrée.',
-            'user'          => ['id' => $registration->user->id, 'name' => $registration->user->name],
+            'user'          => ['id' => $registration->user?->id, 'name' => $registration->full_name ?? $registration->user?->name],
             'checked_in_at' => $registration->checked_in_at->format('Y-m-d H:i:s'),
         ]);
+    }
+
+    // Export CSV des inscrits d'un de mes événements : mêmes données que la liste (nom, code, présence),
+    // sans e-mail ni téléphone. Séparateur « ; » et BOM UTF-8 pour que Excel ouvre les accents correctement.
+    // Protection contre l'injection de formules : toute cellule qui commence par = + - @ (ou tabulation,
+    // retour chariot) est précédée d'une apostrophe, pour qu'Excel ne l'exécute pas.
+    public function export(Request $request, $id)
+    {
+        $event = $this->ownEvent($request, $id);
+
+        if (!$event) {
+            return response()->json(['message' => 'Événement introuvable.'], 404);
+        }
+
+        $data = $request->validate(['lang' => 'sometimes|in:fr,en,pt']);
+        $lang = $data['lang'] ?? 'fr';
+
+        $headers = [
+            'fr' => ['Nom', 'Code d\'entrée', 'Présent', 'Heure du pointage', 'Date d\'inscription'],
+            'en' => ['Name', 'Entry code', 'Present', 'Check-in time', 'Registration date'],
+            'pt' => ['Nome', 'Código de entrada', 'Presente', 'Hora do check-in', 'Data da inscrição'],
+        ][$lang];
+        $yesNo = ['fr' => ['Oui', 'Non'], 'en' => ['Yes', 'No'], 'pt' => ['Sim', 'Não']][$lang];
+
+        $registrations = EventRegistration::with('user:id,name')
+            ->where('event_id', $event->id)
+            ->where('status', 'registered')
+            ->orderBy('id')
+            ->get();
+
+        return response()->streamDownload(function () use ($registrations, $headers, $yesNo) {
+            $out = fopen('php://output', 'w');
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, $headers, ';', '"', '\\');
+
+            foreach ($registrations as $r) {
+                fputcsv($out, array_map([$this, 'safeCell'], [
+                    $r->full_name ?? $r->user?->name,
+                    $r->entry_code,
+                    $r->checked_in_at ? $yesNo[0] : $yesNo[1],
+                    $r->checked_in_at?->format('Y-m-d H:i:s'),
+                    $r->created_at?->format('Y-m-d H:i:s'),
+                ]), ';', '"', '\\');
+            }
+
+            fclose($out);
+        }, "inscrits-evenement-{$event->id}.csv", ['Content-Type' => 'text/csv; charset=UTF-8']);
+    }
+
+    // Neutralise une cellule qu'un tableur lirait comme une formule
+    private function safeCell($value): string
+    {
+        $text = (string) ($value ?? '');
+
+        return preg_match('/^[=+\-@\t\r]/', $text) ? "'" . $text : $text;
     }
 
     private function ownEvent(Request $request, $id): ?Event

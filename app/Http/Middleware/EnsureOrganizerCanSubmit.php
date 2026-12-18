@@ -8,7 +8,7 @@ use Symfony\Component\HttpFoundation\Response;
 
 /**
  * Lot B : un organisateur ne peut soumettre un événement que si son e-mail est vérifié,
- * s'il a une double authentification en place et si son profil est complet.
+ * et si son profil est complet.
  * Sinon : 403 « verification_required » avec la liste de ce qui manque.
  *
  * Lot D : avec le paramètre « allow-drafts » (route POST /events seulement),

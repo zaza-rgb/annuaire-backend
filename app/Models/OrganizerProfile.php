@@ -7,7 +7,8 @@ use Illuminate\Support\Facades\Storage;
 
 class OrganizerProfile extends Model
 {
-    public const TYPES = ['individual', 'association', 'business', 'church_or_community'];
+    // Statut de la structure (cahier des charges v4) : particulier, association, entreprise ou institution
+    public const TYPES = ['individual', 'association', 'business', 'institution'];
 
     // Champs sans lesquels le profil n'est pas complet (le logo et le WhatsApp sont facultatifs).
     public const REQUIRED = ['organization_name', 'organizer_type', 'phone', 'city', 'description'];

@@ -5,7 +5,6 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\User;
 use App\Services\TwoFactor\EmailCodeService;
-use App\Services\TwoFactor\TwoFactorService;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Hash;
@@ -41,18 +40,18 @@ class AuthController extends Controller
 
         // Le rôle et le statut sont fixés ici, par le serveur : jamais « admin » depuis un formulaire.
         $user->role = $data['account_type'];
-        $user->status = $data['account_type'] === 'organizer' ? 'pending' : 'active';
+        $user->status = 'active';
         $user->save();
         $user->refresh();
 
         // Commerçants et organisateurs : lien de vérification de l'e-mail.
-        if (in_array($user->role, ['merchant', 'organizer'], true)) {
+        if (config('verification.require_email') && in_array($user->role, ['merchant', 'organizer'], true)) {
             $this->sendVerificationLink($user);
         }
 
         // Tous les comptes reçoivent un jeton. Un organisateur « pending » garde un accès limité
         // (middleware limit.pending) jusqu'à sa validation par l'administrateur.
-        $token = $user->createToken('auth_token')->plainTextToken;
+        $token = $user->createToken('auth_token', ['*'], $user->role === 'admin' ? now()->addHours(8) : null)->plainTextToken;
 
         $payload = ['user' => $this->userData($user), 'token' => $token];
 
@@ -87,32 +86,29 @@ class AuthController extends Controller
             return response()->json(['message' => 'Compte suspendu.'], 403);
         }
 
-        // Deuxième étape : code envoyé par e-mail (par défaut) ou code de Google Authenticator.
-        $method = $user->loginSecondFactor();
-        if ($method !== null) {
-            return $this->startChallenge($user, $method, $emailCode);
+        // Deuxième étape : code envoyé par e-mail.
+        if ($user->usesEmailTwoFactor()) {
+            return $this->startChallenge($user, $emailCode);
         }
 
-        $token = $user->createToken('auth_token')->plainTextToken;
+        $token = $user->createToken('auth_token', ['*'], $user->role === 'admin' ? now()->addHours(8) : null)->plainTextToken;
 
         return response()->json(['user' => $this->userData($user), 'token' => $token]);
     }
 
     // POST /api/v1/two-factor/challenge : deuxième étape de la connexion
-    public function twoFactorChallenge(Request $request, TwoFactorService $twoFactor)
+    public function twoFactorChallenge(Request $request)
     {
         $data = $request->validate([
             'two_factor_token' => 'required|string|size:64',
-            'code' => 'nullable|digits:6',
-            'recovery_code' => 'nullable|string|max:32',
+            'code' => 'required|digits:6',
         ]);
 
         $key = 'two_factor_login:'.$data['two_factor_token'];
         $payload = Cache::get($key);
         $user = $payload ? User::find($payload['user_id']) : null;
-        $method = $payload['method'] ?? 'totp';
 
-        if (! $payload || ! $user || ! $user->canAuthenticate() || $user->loginSecondFactor() !== $method) {
+        if (! $payload || ! $user || ! $user->canAuthenticate() || ! $user->usesEmailTwoFactor()) {
             Cache::forget($key);
 
             return response()->json(['message' => 'Session expirée. Reconnecte-toi.'], 422);
@@ -120,27 +116,11 @@ class AuthController extends Controller
 
         $failure = 'Code incorrect.';
 
-        if ($method === 'email') {
-            if (empty($data['code'])) {
-                throw ValidationException::withMessages(['code' => ['Saisis le code reçu par e-mail.']]);
-            }
-
-            if (($payload['code_expires_at'] ?? 0) < now()->timestamp) {
-                $ok = false;
-                $failure = 'Code expiré. Demande un nouveau code.';
-            } else {
-                $ok = ! empty($payload['code_hash']) && Hash::check($data['code'], $payload['code_hash']);
-            }
+        if (($payload['code_expires_at'] ?? 0) < now()->timestamp) {
+            $ok = false;
+            $failure = 'Code expiré. Demande un nouveau code.';
         } else {
-            if (empty($data['code']) && empty($data['recovery_code'])) {
-                throw ValidationException::withMessages([
-                    'code' => ['Saisis le code de ton application ou un code de secours.'],
-                ]);
-            }
-
-            $ok = ! empty($data['code'])
-                ? $twoFactor->verifyCode($user, $data['code'])
-                : $twoFactor->useRecoveryCode($user, $data['recovery_code']);
+            $ok = ! empty($payload['code_hash']) && Hash::check($data['code'], $payload['code_hash']);
         }
 
         if (! $ok) {
@@ -162,11 +142,11 @@ class AuthController extends Controller
         Cache::forget($key);
 
         // Recevoir et taper le code prouve que l'adresse e-mail est bien celle de la personne.
-        if ($method === 'email' && ! $user->hasVerifiedEmail()) {
+        if (! $user->hasVerifiedEmail()) {
             $user->markEmailAsVerified();
         }
 
-        $token = $user->createToken('auth_token')->plainTextToken;
+        $token = $user->createToken('auth_token', ['*'], $user->role === 'admin' ? now()->addHours(8) : null)->plainTextToken;
 
         return response()->json(['user' => $this->userData($user), 'token' => $token]);
     }
@@ -182,8 +162,7 @@ class AuthController extends Controller
         $payload = Cache::get($key);
         $user = $payload ? User::find($payload['user_id']) : null;
 
-        if (! $payload || ! $user || ($payload['method'] ?? '') !== 'email'
-            || ! $user->canAuthenticate() || $user->loginSecondFactor() !== 'email') {
+        if (! $payload || ! $user || ! $user->canAuthenticate() || ! $user->usesEmailTwoFactor()) {
             Cache::forget($key);
 
             return response()->json(['message' => 'Session expirée. Reconnecte-toi.'], 422);
@@ -234,11 +213,10 @@ class AuthController extends Controller
     }
 
     // Prépare la deuxième étape de la connexion et renvoie le jeton temporaire.
-    private function startChallenge(User $user, string $method, EmailCodeService $emailCode)
+    private function startChallenge(User $user, EmailCodeService $emailCode)
     {
         $payload = [
             'user_id' => $user->id,
-            'method' => $method,
             'attempts' => 0,
             'expires_at' => now()->addMinutes(self::CHALLENGE_MINUTES)->timestamp,
             'sends' => 0,
@@ -247,30 +225,23 @@ class AuthController extends Controller
             'code_expires_at' => 0,
         ];
 
-        if ($method === 'email') {
-            try {
-                $payload = $this->sendEmailCode($user, $payload, $emailCode);
-            } catch (Throwable $e) {
-                report($e);
+        try {
+            $payload = $this->sendEmailCode($user, $payload, $emailCode);
+        } catch (Throwable $e) {
+            report($e);
 
-                return response()->json(['message' => "Impossible d'envoyer le code par e-mail pour le moment."], 503);
-            }
+            return response()->json(['message' => "Impossible d'envoyer le code par e-mail pour le moment."], 503);
         }
 
         $token = Str::random(64);
         Cache::put('two_factor_login:'.$token, $payload, now()->addMinutes(self::CHALLENGE_MINUTES));
 
-        $response = [
+        return response()->json([
             'two_factor_required' => true,
             'two_factor_token' => $token,
-            'method' => $method,
-        ];
-
-        if ($method === 'email') {
-            $response['email_hint'] = $emailCode->mask($user->email);
-        }
-
-        return response()->json($response);
+            'method' => 'email',
+            'email_hint' => $emailCode->mask($user->email),
+        ]);
     }
 
     // Envoie un nouveau code par e-mail et renvoie l'état mis à jour du jeton temporaire.

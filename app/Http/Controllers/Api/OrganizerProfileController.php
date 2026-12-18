@@ -31,18 +31,23 @@ class OrganizerProfileController extends Controller
             }
         }
 
+        // Ancienne valeur « church_or_community » encore envoyée par le front : lue comme « institution » (v4)
+        if ($request->input('organizer_type') === 'church_or_community') {
+            $request->merge(['organizer_type' => 'institution']);
+        }
+
         $data = $request->validate([
             'organization_name' => ['sometimes', 'required', 'string', 'max:120'],
             'organizer_type' => ['sometimes', 'required', Rule::in(OrganizerProfile::TYPES)],
-            'phone' => ['sometimes', 'required', 'regex:/^\+55\d{10,11}$/'],
-            'whatsapp' => ['sometimes', 'nullable', 'regex:/^\+55\d{10,11}$/'],
+            'phone' => ['sometimes', 'required', 'regex:/^\+[1-9]\d{6,14}$/'],
+            'whatsapp' => ['sometimes', 'nullable', 'regex:/^\+[1-9]\d{6,14}$/'],
             'city' => ['sometimes', 'required', 'string', 'max:100'],
             'description' => ['sometimes', 'required', 'string', 'max:1000'],
             'logo' => ['sometimes', 'nullable', 'file', 'mimes:jpg,jpeg,png,webp', 'max:2048'],
             'remove_logo' => ['sometimes', 'boolean'],
         ], [
-            'phone.regex' => 'Le numéro doit commencer par +55 suivi de 10 ou 11 chiffres.',
-            'whatsapp.regex' => 'Le numéro WhatsApp doit commencer par +55 suivi de 10 ou 11 chiffres.',
+            'phone.regex' => 'Entrez un numéro valide avec l’indicatif du pays.',
+            'whatsapp.regex' => 'Entrez un numéro WhatsApp valide avec l’indicatif du pays.',
         ]);
 
         $user = $request->user();
